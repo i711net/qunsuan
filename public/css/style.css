@@ -173,3 +173,18 @@ body.embed main { padding: 0; max-width: none; }
 body.embed .card { box-shadow: none; border: 1px solid var(--line); }
 body.embed .log { max-height: 160px; }
 .local-frame { width: 100%; height: 640px; border: 0; border-radius: 10px; background: var(--bg); }
+
+/* 分析报告 */
+.rep-intro ol { margin: 6px 0 10px; padding-left: 22px; color: #334155; }
+.rep-status { white-space: pre-wrap; font-size: 14px; color: #1e40af; margin: 8px 0; }
+.rep-status:empty { display: none; }
+.rep-status.bad { color: var(--bad); }
+.report { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 6px; font-size: 15px; line-height: 1.8; }
+.report h1 { font-size: 21px; text-align: center; }
+.report h2 { font-size: 18px; border-bottom: 2px solid #334155; padding-bottom: 4px; margin-top: 28px; }
+.report h3 { font-size: 16px; margin-top: 18px; }
+.report table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 14px; display: block; overflow-x: auto; }
+.report th, .report td { border: 1px solid #cbd5e1; padding: 6px 8px; vertical-align: top; text-align: left; }
+.report th { background: #f1f5f9; }
+.report blockquote { border-left: 4px solid #cbd5e1; margin: 8px 0; padding: 4px 12px; color: #475569; }
+.report .final { background: #f0f7ff; border: 1px solid #bfdbfe; padding: 2px 16px 12px; border-radius: 10px; margin-top: 20px; }

@@ -2,6 +2,7 @@
 import { $, $$, esc, short, fmtMs, store, toast, download, copyText, Conn, CLOSE_REASON, DEV_ICON } from './common.js';
 import { JS_TEMPLATES, AI_TEMPLATES } from './templates.js';
 import { Engine, mountEngineConfig } from './engine.js';
+import { REPORT_SECTIONS, SUMMARY_SECTION, REPORT_SYSTEM_SUFFIX, sectionPrompt, summaryPrompt, mdToHtml, reportHtmlDoc } from './report.js';
 
 const S = {
   code: null, key: null, conn: null,
@@ -166,7 +167,7 @@ function scheduleRender() {
 
 // ───────── 渲染 ─────────
 const jobName = (j) => `#${j.no || '?'} ${j.title}`;
-const fileName = (j, suffix = '') => `任务${j.no || ''}-${j.title}${suffix}`.replace(/[\\/:*?"<>|]/g, '_');
+const fileName = (j, suffix = '') => (`任务${j.no || ''}-${j.title}`.replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 60) + suffix);
 function tasksOf(jobId) {
   const out = [];
   for (const t of S.tasks.values()) if (t.jobId === jobId) out.push(t);
@@ -196,6 +197,7 @@ function render() {
   renderJobs();
   if (S.modal && S.modal.kind === 'results') renderResults();
   checkSummaryWait();
+  checkWaiters();
 }
 
 function renderDevices() {
@@ -265,6 +267,7 @@ function renderJobs() {
       <div class="btns">
         <button class="sm" data-act="results" data-id="${j.id}">查看结果</button>
         <button class="sm primary" data-act="summary" data-id="${j.id}">汇总</button>
+        ${j.meta && (j.meta.summaryOf || j.meta.reportOf) ? '' : `<button class="sm ${store.get('qs.report.' + j.id) ? 'primary' : ''}" data-act="report" data-id="${j.id}">📑 分析报告${REP[j.id] && REP[j.id].running ? '（生成中）' : store.get('qs.report.' + j.id) ? '（已生成）' : ''}</button>`}
         <button class="sm ghost" data-act="pause" data-id="${j.id}">${j.paused ? '继续' : '暂停'}</button>
         ${st.fail ? `<button class="sm ghost" data-act="retry" data-id="${j.id}">重试出错的</button>` : ''}
         <button class="sm ghost" data-act="md" data-id="${j.id}">导出 Markdown</button>
@@ -283,6 +286,7 @@ $('#jobs').addEventListener('click', (e) => {
   switch (b.dataset.act) {
     case 'results': S.modal = { kind: 'results', jobId: job.id, filter: 'all' }; openModal('结果 · ' + jobName(job)); renderResults(); break;
     case 'summary': summarize(job); break;
+    case 'report': openReport(job); break;
     case 'pause': S.conn.send({ type: 'pauseJob', jobId: job.id, paused: !job.paused }); break;
     case 'retry': S.conn.send({ type: 'retryFailed', jobId: job.id }); break;
     case 'md': download(fileName(job, '.md'), toMarkdown(job), 'text/markdown'); break;
@@ -389,6 +393,17 @@ async function summarize(job) {
   const head = `<p class="muted">已完成 ${st.done}/${st.total}，成功 ${st.ok}${st.fail ? '，出错 ' + st.fail : ''}${st.done < st.total ? '（任务还没全部完成，以下是目前的汇总）' : ''}</p>`;
 
   if (job.kind === 'js') {
+    const text = jsSummaryText(job, tasks, outputs);
+    showSummary(job, head + `<pre class="summary">${esc(text)}</pre>
+      <div class="btns"><button class="sm" id="sum-copy">复制</button><button class="sm primary" id="sum-report">📑 生成完整分析报告</button></div>`);
+    $('#sum-copy').onclick = () => copyText(text);
+    $('#sum-report').onclick = () => openReport(job);
+    return;
+  }
+  return summarizeAi(job, tasks, head);
+}
+
+function jsSummaryText(job, tasks, outputs) {
     let text;
     try {
       if (job.summarize && job.summarize.includes('summarize')) {
@@ -403,29 +418,49 @@ async function summarize(job) {
     } catch (e) {
       text = '汇总函数出错：' + e.message;
     }
-    showSummary(job, head + `<pre class="summary">${esc(text)}</pre>
-      <div class="btns"><button class="sm" id="sum-copy">复制</button></div>`);
-    $('#sum-copy').onclick = () => copyText(text);
-    return;
-  }
+    return text;
+}
 
+// 把所有成功结果整理成给 AI 看的材料
+function buildMaterial(job) {
+  const { tasks, outputs } = goodOutputs(job);
+  const devs = new Set();
+  let items = 0;
+  let material;
+  if (job.kind === 'js') {
+    material = '【程序汇总】\n' + jsSummaryText(job, tasks, outputs) + '\n\n【各份结果】\n' + tasks.map((t) => {
+      const g = t.results.find((r) => r.ok);
+      if (!g) return '';
+      items++; devs.add(g.name);
+      return `#${t.i + 1} 输入 ${short(t.input, 120)} → ${short(g.out, 300)}（${g.name}）`;
+    }).filter(Boolean).join('\n');
+  } else {
+    material = tasks.map((t) => {
+      const oks = t.results.filter((r) => r.ok);
+      if (!oks.length) return '';
+      items++; oks.forEach((r) => devs.add(r.name));
+      return `【第 ${t.i + 1} 项：${itemText(job, t)}】\n` + oks.map((r) => `（${r.name}）\n${r.out}`).join('\n\n');
+    }).filter(Boolean).join('\n\n-----\n\n');
+  }
+  return { material: items ? material : '', items, devices: devs.size };
+}
+
+async function summarizeAi(job, tasks, head) {
   // AI 任务：主控 AI 汇总，或交给在线设备的 AI 汇总
-  const material = tasks.map((t) => {
-    const oks = t.results.filter((r) => r.ok);
-    if (!oks.length) return '';
-    return `【第 ${t.i + 1} 项：${itemText(job, t)}】\n` + oks.map((r) => `（${r.name}）\n${r.out}`).join('\n\n');
-  }).filter(Boolean).join('\n\n-----\n\n');
+  const { material } = buildMaterial(job);
   if (!material) return showSummary(job, head + '<p>还没有成功的结果可以汇总。</p>');
 
   showSummary(job, head + `
     <div class="btns" style="margin-top:0">
       <button class="sm" id="sum-host">用主控 AI 汇总</button>
       <button class="sm" id="sum-dev">交给在线设备的 AI 汇总</button>
+      <button class="sm primary" id="sum-report">📑 生成完整分析报告</button>
       <button class="sm ghost" id="sum-raw">只导出原始结果</button>
     </div>
     <div id="sum-status" class="muted mt"></div><pre id="sum-out" class="summary hidden"></pre>
     <div class="btns"><button class="sm hidden" id="sum-copy">复制</button><button class="sm ghost hidden" id="sum-dl">下载 Markdown</button></div>`);
   $('#sum-raw').onclick = () => download(fileName(job, '-原始结果.md'), toMarkdown(job), 'text/markdown');
+  $('#sum-report').onclick = () => openReport(job);
   $('#sum-host').onclick = () => summaryByHost(job, material);
   $('#sum-dev').onclick = () => summaryByDevice(job, material);
 
@@ -506,6 +541,191 @@ function checkSummaryWait() {
     if (g) showSummaryText(job, g.out, '设备 ' + g.name);
     else { m.waitFor = null; sumStatus('设备汇总失败：' + (t.results[0] && t.results[0].err), 'bad'); }
   } else if (Object.keys(t.assigned).length) sumStatus('设备正在汇总…');
+}
+
+// ───────── 完整分析报告 ─────────
+const REP = {}; // jobId -> {running, log:[], steps}
+const waiters = [];
+
+function waitForJob(match, onProgress) {
+  return new Promise((resolve) => { waiters.push({ match, resolve, onProgress }); checkWaiters(); });
+}
+function checkWaiters() {
+  for (const w of [...waiters]) {
+    const j = [...S.jobs.values()].find(w.match);
+    if (!j) continue;
+    const ts = tasksOf(j.id);
+    if (!ts.length) continue;
+    const done = ts.filter((t) => t.done).length;
+    w.onProgress && w.onProgress(done, ts.length, ts);
+    if (done === ts.length) { waiters.splice(waiters.indexOf(w), 1); w.resolve(ts); }
+  }
+}
+
+function repLog(job, text, cls = '') {
+  const r = REP[job.id];
+  if (!r) return;
+  r.status = { text, cls };
+  if (S.modal && S.modal.kind === 'report' && S.modal.jobId === job.id) {
+    const el = $('#rep-status');
+    if (el) { el.className = 'rep-status ' + cls; el.textContent = text; }
+  }
+}
+
+function openReport(job) {
+  S.modal = { kind: 'report', jobId: job.id };
+  openModal('分析报告 · ' + jobName(job));
+  const saved = store.get('qs.report.' + job.id);
+  const running = REP[job.id] && REP[job.id].running;
+  const aiDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
+  const hostOk = hostEngineUI.get().type !== 'none';
+  const { items, devices } = buildMaterial(job);
+  $('#m-body').innerHTML = `
+    <div class="rep-intro">
+      <p>根据本任务收集到的 <b>${items}</b> 项结果（来自 ${devices} 台设备），按以下结构写一份完整报告：</p>
+      <ol class="small">${REPORT_SECTIONS.map((x) => `<li>${esc(x.title.replace(/^.、/, ''))}</li>`).join('')}<li><b>总结报告</b>：目前分析结果、可能情况、具体怎么安排、具体怎么解决、风险与应对、待验证问题</li></ol>
+      <div class="btns">
+        <button class="sm ${aiDevs.length >= 2 || !hostOk ? 'primary' : ''}" id="rep-dev" ${running || !items ? 'disabled' : ''}>交给在线设备并行生成（${aiDevs.length} 台可用）</button>
+        <button class="sm ${hostOk && aiDevs.length < 2 ? 'primary' : ''}" id="rep-host" ${running || !items ? 'disabled' : ''}>用主控 AI 生成${hostOk ? '' : '（未设置）'}</button>
+      </div>
+      <p class="hint">设备并行：前五章分给多台设备同时写，再由一台设备写总结，较快。浏览器小模型写长报告质量有限，建议至少一台设备或主控用在线 API。生成过程中可以关掉这个窗口，完成后任务卡上会显示“已生成”。</p>
+    </div>
+    <div id="rep-status" class="rep-status ${running && REP[job.id].status ? REP[job.id].status.cls : ''}">${running && REP[job.id].status ? esc(REP[job.id].status.text) : ''}</div>
+    <div id="rep-view"></div>`;
+  $('#rep-dev').onclick = () => generateReport(job, 'device');
+  $('#rep-host').onclick = () => generateReport(job, 'host');
+  if (saved) showReport(job, saved);
+  if (!items) repStatusText('还没有成功的结果，无法生成报告。', 'bad');
+}
+function repStatusText(text, cls) { const el = $('#rep-status'); if (el) { el.className = 'rep-status ' + cls; el.textContent = text; } }
+
+function showReport(job, rep) {
+  if (!S.modal || S.modal.kind !== 'report' || S.modal.jobId !== job.id) return;
+  const title = '分析报告：' + jobName(job);
+  $('#rep-view').innerHTML = `
+    <div class="btns">
+      <button class="sm" id="rep-copy">复制 Markdown</button>
+      <button class="sm" id="rep-md">下载 Markdown</button>
+      <button class="sm" id="rep-doc">下载 Word</button>
+      <button class="sm" id="rep-print">打印 / 另存为 PDF</button>
+      <button class="sm ghost" id="rep-full">下载（含原始材料附录）</button>
+      <span class="muted small">生成于 ${new Date(rep.at).toLocaleString()} · ${esc(rep.by)}</span>
+    </div>
+    <article class="report">${reportHtmlDoc(title, rep.md).replace(/^[\s\S]*<body>|<\/body>[\s\S]*$/g, '')}</article>`;
+  $('#rep-copy').onclick = () => copyText(rep.md);
+  $('#rep-md').onclick = () => download(fileName(job, '-分析报告.md'), rep.md, 'text/markdown');
+  $('#rep-full').onclick = () => download(fileName(job, '-分析报告-含附录.md'), rep.md + '\n\n---\n\n# 附录：原始材料\n\n' + toMarkdown(job), 'text/markdown');
+  $('#rep-doc').onclick = () => download(fileName(job, '-分析报告.doc'), reportHtmlDoc(title, rep.md), 'application/msword');
+  $('#rep-print').onclick = () => {
+    const w = window.open('', '_blank');
+    if (!w) return toast('浏览器拦截了弹出窗口，请允许后重试');
+    w.document.write(reportHtmlDoc(title, rep.md));
+    w.document.close();
+    setTimeout(() => w.print(), 400);
+  };
+}
+
+async function generateReport(job, via) {
+  const { material, items, devices } = buildMaterial(job);
+  if (!items) return;
+  const topic = (job.meta && job.meta.topic) || '';
+  const system = (job.system || '你是严谨的分析专家，用简体中文写作。') + REPORT_SYSTEM_SUFFIX;
+  const aiDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
+  if (via === 'device' && !aiDevs.length) return repStatusText('没有能运行 AI 的在线设备。请让设备在节点页加载 AI 引擎，或改用主控 AI。', 'bad');
+  if (via === 'host' && hostEngineUI.get().type === 'none') return repStatusText('请先在页面底部“主控 AI”里选择引擎。', 'bad');
+  if (via === 'device' && (!S.conn || !S.conn.open)) return repStatusText('还没连上服务器', 'bad');
+
+  REP[job.id] = { running: true };
+  $$('#rep-dev, #rep-host').forEach((b) => (b.disabled = true));
+  scheduleRender();
+  const sections = {};
+  let by = '';
+  try {
+    if (via === 'host') {
+      const eng = await getHostEngine((txt, p) => repLog(job, `加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
+      by = '主控 AI · ' + eng.label();
+      const clip = eng.maxInputChars;
+      const mat = material.length > clip ? material.slice(0, clip) + '\n…（材料过长已截断）' : material;
+      const ctx = { title: job.title, topic, material: mat, deviceCount: devices, itemCount: items };
+      for (let k = 0; k < REPORT_SECTIONS.length; k++) {
+        const sec = REPORT_SECTIONS[k];
+        repLog(job, `第 ${k + 1}/6 步：正在写「${sec.title}」…`);
+        sections[sec.key] = await eng.chat(system, sectionPrompt(ctx, sec.task), { temperature: 0.4, maxTokens: 2000 });
+      }
+      repLog(job, '第 6/6 步：正在写「六、总结报告」…');
+      const prev = REPORT_SECTIONS.map((x) => `## ${x.title}\n\n${sections[x.key]}`).join('\n\n');
+      sections.final = await eng.chat(system, summaryPrompt({ title: job.title, topic }, prev.length > clip ? prev.slice(0, clip) : prev, SUMMARY_SECTION.task), { temperature: 0.3, maxTokens: 3000 });
+    } else {
+      const hasApi = aiDevs.some((d) => d.caps.big);
+      const clip = hasApi ? 50000 : 4000;
+      const mat = material.length > clip ? material.slice(0, clip) + '\n…（材料过长已截断）' : material;
+      const ctx = { title: job.title, topic, material: mat, deviceCount: devices, itemCount: items };
+      const rid = Date.now().toString(36);
+      // 第一步：五个分析章节，分给多台设备并行
+      S.conn.send({
+        type: 'addJob',
+        job: {
+          title: `报告#${job.no} ${job.title} · 分析章节`, kind: 'ai', system,
+          prompt: sectionPrompt(ctx, '{{item}}'),
+          temperature: 0.4, maxTokens: 2000, redundancy: 1, timeout: 900,
+          meta: { reportOf: job.id, rid, phase: 1, bigctx: true, desc: `为 ${jobName(job)} 生成报告的前五章（多台设备并行）` },
+        },
+        inputs: REPORT_SECTIONS.map((x) => `【${x.title}】\n${x.task}`),
+      });
+      repLog(job, '第 1 步：前五章已分给在线设备并行撰写…');
+      const ts = await waitForJob((j) => j.meta && j.meta.rid === rid && j.meta.phase === 1, (d, n, list) => {
+        const who = list.map((t) => Object.keys(t.assigned).length ? `第${t.i + 1}章进行中` : t.done ? `第${t.i + 1}章✓` : `第${t.i + 1}章等待`).join(' · ');
+        repLog(job, `第 1 步：分析章节 ${d}/${n} 完成（${who}）`);
+      });
+      const names = new Set();
+      ts.forEach((t, k) => {
+        const g = t.results.find((r) => r.ok);
+        if (g) names.add(g.name);
+        sections[REPORT_SECTIONS[k].key] = g ? g.out : `（本章生成失败：${t.results[0] ? t.results[0].err : '未知原因'}）`;
+      });
+      // 第二步：总结报告
+      const prev = REPORT_SECTIONS.map((x) => `## ${x.title}\n\n${sections[x.key]}`).join('\n\n');
+      S.conn.send({
+        type: 'addJob',
+        job: {
+          title: `报告#${job.no} ${job.title} · 总结报告`, kind: 'ai', system,
+          prompt: summaryPrompt({ title: job.title, topic }, prev.length > clip ? prev.slice(0, clip) : prev, SUMMARY_SECTION.task),
+          temperature: 0.3, maxTokens: 3000, redundancy: 1, timeout: 900,
+          meta: { reportOf: job.id, rid, phase: 2, bigctx: true, desc: `为 ${jobName(job)} 写总结报告` },
+        },
+        inputs: [''],
+      });
+      repLog(job, '第 2 步：正在写「六、总结报告」…');
+      const fs = await waitForJob((j) => j.meta && j.meta.rid === rid && j.meta.phase === 2, () => {});
+      const g = fs[0].results.find((r) => r.ok);
+      if (g) names.add(g.name);
+      sections.final = g ? g.out : `（总结报告生成失败：${fs[0].results[0] ? fs[0].results[0].err : '未知原因'}）`;
+      by = '设备并行 · ' + [...names].join('、');
+    }
+
+    const now = new Date();
+    const md = [
+      `# 分析报告：${jobName(job)}`,
+      '',
+      `> 生成时间：${now.toLocaleString()} ｜ 材料：${items} 项结果，来自 ${devices} 台设备 ｜ 撰写：${by}`,
+      topic ? `>\n> 原始问题：${topic.replace(/\s+/g, ' ')}` : '',
+      '',
+      ...REPORT_SECTIONS.map((x) => `## ${x.title}\n\n${sections[x.key]}\n`),
+      `## ${SUMMARY_SECTION.title}\n\n${sections.final}\n`,
+    ].join('\n');
+    const rep = { md, at: Date.now(), by };
+    store.set('qs.report.' + job.id, rep);
+    REP[job.id] = { running: false };
+    repLog(job, '');
+    toast(`报告已生成：${jobName(job)}`, 4000);
+    if (S.modal && S.modal.kind === 'report' && S.modal.jobId === job.id) { openReport(job); }
+  } catch (e) {
+    REP[job.id] = { running: false };
+    repStatusText('生成报告失败：' + e.message, 'bad');
+    $$('#rep-dev, #rep-host').forEach((b) => (b.disabled = false));
+    if (via === 'host') hostEngine = null;
+  }
+  scheduleRender();
 }
 
 function toMarkdown(job) {

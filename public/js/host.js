@@ -1,0 +1,575 @@
+// 群算台 · 主控页
+import { $, $$, esc, short, fmtMs, store, toast, download, copyText, Conn, CLOSE_REASON, DEV_ICON } from './common.js';
+import { JS_TEMPLATES, AI_TEMPLATES } from './templates.js';
+import { Engine, mountEngineConfig } from './engine.js';
+
+const S = {
+  code: null, key: null, conn: null,
+  jobs: new Map(), tasks: new Map(), devices: [],
+  modal: null, // {kind:'results'|'summary', jobId, filter}
+};
+
+// ───────── 房间管理 ─────────
+function recentRooms() { return store.get('qs.rooms', []); }
+function saveRoom(code, key) {
+  const list = recentRooms().filter((r) => r.code !== code);
+  list.unshift({ code, key, at: Date.now() });
+  store.set('qs.rooms', list.slice(0, 8));
+  store.set('qs.current', { code, key });
+}
+function forgetRoom(code) {
+  store.set('qs.rooms', recentRooms().filter((r) => r.code !== code));
+  const cur = store.get('qs.current');
+  if (cur && cur.code === code) store.del('qs.current');
+}
+
+function showSetup() {
+  if (S.conn) { S.conn.close(); S.conn = null; }
+  $('#setup').classList.remove('hidden');
+  $('#dash').classList.add('hidden');
+  $('#room-badge').classList.add('hidden');
+  $('#btn-leave').classList.add('hidden');
+  setDot('off');
+  const list = recentRooms();
+  $('#recent-wrap').classList.toggle('hidden', !list.length);
+  $('#recent').innerHTML = list.map((r) => `
+    <div class="recent-item">
+      <button class="ghost" data-enter="${esc(r.code)}">进入 <b>${esc(r.code)}</b></button>
+      <span class="muted">${new Date(r.at).toLocaleString()}</span>
+      <button class="ghost sm" data-forget="${esc(r.code)}">移除</button>
+    </div>`).join('');
+}
+
+$('#recent').addEventListener('click', (e) => {
+  const en = e.target.closest('[data-enter]');
+  const fg = e.target.closest('[data-forget]');
+  if (en) { const r = recentRooms().find((x) => x.code === en.dataset.enter); if (r) enterRoom(r.code, r.key); }
+  if (fg) { forgetRoom(fg.dataset.forget); showSetup(); }
+});
+
+$('#btn-create').onclick = async () => {
+  $('#btn-create').disabled = true;
+  try {
+    const r = await fetch('/api/room', { method: 'POST' });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || '创建失败');
+    enterRoom(d.code, d.hostKey);
+  } catch (e) {
+    toast('创建房间失败：' + e.message);
+  } finally {
+    $('#btn-create').disabled = false;
+  }
+};
+
+$('#btn-enter').onclick = () => {
+  const code = $('#in-code').value.trim().toUpperCase();
+  const key = $('#in-key').value.trim();
+  if (!code || !key) return toast('请填写房间码和主控密钥');
+  enterRoom(code, key);
+};
+
+$('#btn-leave').onclick = () => { store.del('qs.current'); showSetup(); };
+
+function setDot(state) {
+  const d = $('#conn-dot');
+  d.className = 'dot ' + (state === 'open' ? 'on' : state === 'off' ? 'off' : 'wait');
+  d.title = { open: '已连接', off: '未连接', connecting: '连接中…', retry: '重连中…' }[state] || state;
+}
+
+function enterRoom(code, key) {
+  S.code = code; S.key = key;
+  S.jobs.clear(); S.tasks.clear(); S.devices = [];
+  saveRoom(code, key);
+  $('#setup').classList.add('hidden');
+  $('#dash').classList.remove('hidden');
+  $('#room-badge').textContent = '房间 ' + code;
+  $('#room-badge').classList.remove('hidden');
+  $('#btn-leave').classList.remove('hidden');
+
+  const link = `${location.origin}/node.html?room=${code}`;
+  $('#room-code').textContent = code;
+  $('#join-link').value = link;
+  $('#btn-self-node').href = link;
+  const qrBox = $('#qr');
+  try {
+    const qr = window.qrcode(0, 'M');
+    qr.addData(link);
+    qr.make();
+    qrBox.innerHTML = qr.createSvgTag(4, 2);
+  } catch {
+    qrBox.innerHTML = '<p class="muted">二维码加载失败，请用链接</p>';
+  }
+
+  if (S.conn) S.conn.close();
+  S.conn = new Conn(() => ({ room: code, role: 'host', key }), {
+    onMsg,
+    onStatus: (st, codeNum) => {
+      setDot(st === 'fatal' ? 'off' : st);
+      if (st === 'fatal') {
+        toast(CLOSE_REASON[codeNum] || '连接被关闭', 5000);
+        if (codeNum === 4004 || codeNum === 4003) { forgetRoom(code); showSetup(); }
+      }
+    },
+  });
+  render();
+}
+
+$('#btn-copy-link').onclick = () => copyText($('#join-link').value);
+$('#btn-copy-key').onclick = () => copyText(`房间码：${S.code}\n主控密钥：${S.key}`);
+
+// ───────── 消息 ─────────
+function onMsg(m) {
+  switch (m.type) {
+    case 'snapshot':
+      S.jobs.clear(); S.tasks.clear();
+      for (const j of m.jobs) S.jobs.set(j.id, j);
+      break;
+    case 'job': S.jobs.set(m.job.id, m.job); break;
+    case 'tasks': for (const t of m.list) S.tasks.set(t.id, t); break;
+    case 'jobDeleted':
+      S.jobs.delete(m.jobId);
+      for (const id of [...S.tasks.keys()]) if (S.tasks.get(id).jobId === m.jobId) S.tasks.delete(id);
+      if (S.modal && S.modal.jobId === m.jobId) closeModal();
+      break;
+    case 'devices': S.devices = m.list; break;
+    case 'error': toast('服务端：' + m.message, 4000); break;
+  }
+  scheduleRender();
+}
+
+let renderPending = false;
+function scheduleRender() {
+  if (renderPending) return;
+  renderPending = true;
+  setTimeout(() => { renderPending = false; render(); }, 250);
+}
+
+// ───────── 渲染 ─────────
+function tasksOf(jobId) {
+  const out = [];
+  for (const t of S.tasks.values()) if (t.jobId === jobId) out.push(t);
+  return out.sort((a, b) => a.i - b.i);
+}
+
+function jobStats(job) {
+  const st = { total: 0, done: 0, ok: 0, fail: 0, running: 0, counter: 0, ms: 0, msN: 0 };
+  for (const t of S.tasks.values()) {
+    if (t.jobId !== job.id) continue;
+    st.total++;
+    if (t.done) {
+      st.done++;
+      const good = t.results.find((r) => r.ok);
+      if (good) {
+        st.ok++;
+        if (good.out && typeof good.out === 'object' && good.out.pass === false) st.counter++;
+      } else st.fail++;
+    } else if (Object.keys(t.assigned).length) st.running++;
+    for (const r of t.results) if (r.ok) { st.ms += r.ms; st.msN++; }
+  }
+  return st;
+}
+
+function render() {
+  renderDevices();
+  renderJobs();
+  if (S.modal && S.modal.kind === 'results') renderResults();
+}
+
+function renderDevices() {
+  $('#dev-count').textContent = S.devices.length;
+  if (!S.devices.length) { $('#devices').innerHTML = '<p class="muted">还没有设备加入。用手机扫左边的二维码试试。</p>'; return; }
+  $('#devices').innerHTML = S.devices.map((d) => `
+    <div class="device ${d.paused ? 'paused' : ''}">
+      <div class="dev-icon">${DEV_ICON[d.dev] || '💻'}</div>
+      <div class="dev-main">
+        <div><b>${esc(d.name)}</b> ${d.paused ? '<span class="pill warn">已暂停</span>' : ''}</div>
+        <div class="muted small">
+          ${d.caps.js ? '<span class="pill">程序</span>' : ''}
+          ${d.caps.ai ? `<span class="pill ai">AI · ${esc(d.engine)}</span>` : ''}
+          ${!d.caps.js && !d.caps.ai ? '<span class="pill warn">无可用能力</span>' : ''}
+        </div>
+      </div>
+      <div class="dev-stats">
+        <div><span class="${d.running ? 'spin' : ''}">⚙</span> ${d.running}</div>
+        <div class="ok">✓ ${d.done}</div>
+        ${d.fail ? `<div class="bad">✗ ${d.fail}</div>` : ''}
+      </div>
+      <button class="ghost sm" data-kick="${esc(d.id)}" title="移出">✕</button>
+    </div>`).join('');
+}
+
+$('#devices').addEventListener('click', (e) => {
+  const k = e.target.closest('[data-kick]');
+  if (k && confirm('把这台设备移出房间？')) S.conn.send({ type: 'kick', nodeId: k.dataset.kick });
+});
+
+function renderJobs() {
+  const jobs = [...S.jobs.values()].sort((a, b) => b.created - a.created);
+  if (!jobs.length) { $('#jobs').innerHTML = '<p class="muted">还没有任务。在上面选一个模板发布试试。</p>'; return; }
+  const capJs = S.devices.filter((d) => d.caps.js && !d.paused).length;
+  const capAi = S.devices.filter((d) => d.caps.ai && !d.paused).length;
+  $('#jobs').innerHTML = jobs.map((j) => {
+    const st = jobStats(j);
+    const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
+    const finished = st.total && st.done === st.total;
+    const capable = j.kind === 'ai' ? capAi : capJs;
+    let warn = '';
+    if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai' ? '没有可运行 AI 的设备（节点需要先加载 AI 引擎）' : '没有在线设备';
+    else if (!finished && j.redundancy > capable) warn = `每份要 ${j.redundancy} 台设备，但只有 ${capable} 台能做，部分任务会一直等待`;
+    return `
+    <div class="job ${finished ? 'finished' : ''}">
+      <div class="job-head">
+        <span class="pill ${j.kind === 'ai' ? 'ai' : ''}">${j.kind === 'ai' ? 'AI' : '程序'}</span>
+        <b>${esc(j.title)}</b>
+        ${j.paused ? '<span class="pill warn">已暂停</span>' : ''}
+        ${finished ? '<span class="pill ok">完成</span>' : ''}
+        <span class="muted small">${new Date(j.created).toLocaleTimeString()}</span>
+      </div>
+      <div class="bar"><div style="width:${pct}%"></div></div>
+      <div class="job-stats small">
+        <span>${st.done}/${st.total}（${pct}%）</span>
+        <span>进行中 ${st.running}</span>
+        <span class="ok">成功 ${st.ok}</span>
+        ${st.counter ? `<span class="bad">不通过 ${st.counter}</span>` : ''}
+        ${st.fail ? `<span class="bad">出错 ${st.fail}</span>` : ''}
+        ${st.msN ? `<span class="muted">平均 ${fmtMs(Math.round(st.ms / st.msN))}/份</span>` : ''}
+        ${j.redundancy > 1 ? `<span class="muted">×${j.redundancy} 交叉验证</span>` : ''}
+      </div>
+      ${warn ? `<div class="warnline">⚠ ${esc(warn)}</div>` : ''}
+      <div class="btns">
+        <button class="sm" data-act="results" data-id="${j.id}">查看结果</button>
+        <button class="sm primary" data-act="summary" data-id="${j.id}">汇总</button>
+        <button class="sm ghost" data-act="pause" data-id="${j.id}">${j.paused ? '继续' : '暂停'}</button>
+        ${st.fail ? `<button class="sm ghost" data-act="retry" data-id="${j.id}">重试出错的</button>` : ''}
+        <button class="sm ghost" data-act="md" data-id="${j.id}">导出 Markdown</button>
+        <button class="sm ghost" data-act="json" data-id="${j.id}">导出 JSON</button>
+        <button class="sm ghost danger" data-act="del" data-id="${j.id}">删除</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+$('#jobs').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const job = S.jobs.get(b.dataset.id);
+  if (!job) return;
+  switch (b.dataset.act) {
+    case 'results': S.modal = { kind: 'results', jobId: job.id, filter: 'all' }; openModal('结果 · ' + job.title); renderResults(); break;
+    case 'summary': summarize(job); break;
+    case 'pause': S.conn.send({ type: 'pauseJob', jobId: job.id, paused: !job.paused }); break;
+    case 'retry': S.conn.send({ type: 'retryFailed', jobId: job.id }); break;
+    case 'md': download(`${job.title}.md`, toMarkdown(job), 'text/markdown'); break;
+    case 'json': download(`${job.title}.json`, JSON.stringify({ job, tasks: tasksOf(job.id) }, null, 2), 'application/json'); break;
+    case 'del': if (confirm(`删除任务“${job.title}”及其全部结果？`)) S.conn.send({ type: 'deleteJob', jobId: job.id }); break;
+  }
+});
+
+// ───────── 弹窗 ─────────
+function openModal(title) { $('#m-title').textContent = title; $('#modal').classList.remove('hidden'); document.body.style.overflow = 'hidden'; }
+function closeModal() { S.modal = null; $('#modal').classList.add('hidden'); document.body.style.overflow = ''; }
+$('#m-close').onclick = closeModal;
+$('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+
+function itemText(job, t) {
+  if (job.kind === 'ai') return typeof t.input === 'string' && t.input ? t.input : `第 ${t.i + 1} 次`;
+  return typeof t.input === 'string' ? t.input : JSON.stringify(t.input);
+}
+
+function outText(v) { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); }
+
+function consistent(t) {
+  const oks = t.results.filter((r) => r.ok);
+  if (oks.length < 2) return null;
+  const a = JSON.stringify(oks[0].out);
+  return oks.every((r) => JSON.stringify(r.out) === a);
+}
+
+function renderResults() {
+  const job = S.jobs.get(S.modal.jobId);
+  if (!job) return closeModal();
+  const all = tasksOf(job.id);
+  const f = S.modal.filter;
+  const list = all.filter((t) => {
+    const good = t.results.find((r) => r.ok);
+    if (f === 'fail') return t.done && !good;
+    if (f === 'counter') return good && good.out && good.out.pass === false;
+    if (f === 'diff') return consistent(t) === false;
+    if (f === 'pending') return !t.done;
+    return true;
+  });
+  const body = $('#m-body');
+  const keepScroll = body.scrollTop;
+  const openSet = new Set($$('details[open][data-k]', body).map((d) => d.dataset.k));
+  const filters = [['all', '全部'], ['pending', '未完成'], ['counter', '不通过(pass=false)'], ['fail', '出错'], ['diff', '交叉结果不一致']];
+  body.innerHTML = `
+    <div class="filters">${filters.map(([k, n]) => `<button class="sm ${k === f ? 'primary' : 'ghost'}" data-filter="${k}">${n}</button>`).join('')}
+      <span class="muted small">共 ${list.length} 项${list.length > 500 ? '，只显示前 500 项' : ''}</span></div>
+    <div class="results">
+    ${list.slice(0, 500).map((t) => {
+      const c = consistent(t);
+      const status = t.done ? (t.results.some((r) => r.ok) ? '<span class="pill ok">完成</span>' : '<span class="pill bad">出错</span>')
+        : Object.keys(t.assigned).length ? '<span class="pill wait">进行中</span>' : '<span class="pill">等待</span>';
+      return `<div class="res-row">
+        <div class="res-head"><b>#${t.i + 1}</b> ${status} ${c === false ? '<span class="pill bad">结果不一致</span>' : c ? '<span class="pill ok">一致</span>' : ''}
+          <span class="muted small res-input">${esc(short(itemText(job, t), 120))}</span></div>
+        ${t.results.map((r, k) => {
+          const passBad = r.ok && r.out && r.out.pass === false;
+          const preview = r.ok ? short(r.out, 140) : r.err;
+          return `<details class="res ${r.ok ? (passBad ? 'counter' : '') : 'bad'}" data-k="${t.id}-${k}" ${openSet.has(t.id + '-' + k) ? 'open' : ''}>
+            <summary><span class="who">${esc(r.name)} · ${fmtMs(r.ms)}</span> ${esc(preview)}</summary>
+            <pre>${esc(r.ok ? outText(r.out) : r.err)}</pre></details>`;
+        }).join('')}
+      </div>`;
+    }).join('')}
+    </div>`;
+  body.scrollTop = keepScroll;
+}
+
+$('#m-body').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-filter]');
+  if (b && S.modal) { S.modal.filter = b.dataset.filter; renderResults(); }
+});
+
+// ───────── 汇总 ─────────
+function goodOutputs(job) {
+  const tasks = tasksOf(job.id);
+  const outputs = [];
+  for (const t of tasks) { const g = t.results.find((r) => r.ok); if (g) outputs.push(g.out); }
+  return { tasks, outputs };
+}
+
+function showSummary(job, html) {
+  S.modal = { kind: 'summary', jobId: job.id };
+  openModal('汇总 · ' + job.title);
+  $('#m-body').innerHTML = html;
+}
+
+let hostEngine = null, hostEngineKey = '';
+async function getHostEngine(onProgress) {
+  const cfg = hostEngineUI.get();
+  if (cfg.type === 'none') throw new Error('请先在页面底部“主控 AI”里选择一个 AI 引擎');
+  const key = JSON.stringify(cfg);
+  if (hostEngine && hostEngineKey === key && hostEngine.ready) return hostEngine;
+  hostEngine = new Engine(cfg);
+  hostEngineKey = key;
+  await hostEngine.init(onProgress);
+  return hostEngine;
+}
+
+async function summarize(job) {
+  const { tasks, outputs } = goodOutputs(job);
+  const st = jobStats(job);
+  const head = `<p class="muted">已完成 ${st.done}/${st.total}，成功 ${st.ok}${st.fail ? '，出错 ' + st.fail : ''}${st.done < st.total ? '（任务还没全部完成，以下是目前的汇总）' : ''}</p>`;
+
+  if (job.kind === 'js') {
+    let text;
+    try {
+      if (job.summarize && job.summarize.includes('summarize')) {
+        const fn = new Function('outputs', 'tasks', job.summarize + '\nreturn summarize(outputs, tasks);');
+        const r = fn(outputs, tasks);
+        text = typeof r === 'string' ? r : JSON.stringify(r, null, 2);
+      } else {
+        const bad = tasks.filter((t) => { const g = t.results.find((r) => r.ok); return g && g.out && g.out.pass === false; });
+        text = `成功执行 ${outputs.length} 份。\n通过(pass≠false)：${outputs.length - bad.length} 份\n不通过(pass=false)：${bad.length} 份`;
+        if (bad.length) text += '\n\n不通过的输入：\n' + bad.slice(0, 100).map((t) => `#${t.i + 1}  ${short(t.input, 200)}  →  ${short(t.results.find((r) => r.ok).out, 200)}`).join('\n');
+      }
+    } catch (e) {
+      text = '汇总函数出错：' + e.message;
+    }
+    showSummary(job, head + `<pre class="summary">${esc(text)}</pre>
+      <div class="btns"><button class="sm" id="sum-copy">复制</button></div>`);
+    $('#sum-copy').onclick = () => copyText(text);
+    return;
+  }
+
+  // AI 任务：交给主控 AI 汇总
+  const material = tasks.map((t) => {
+    const oks = t.results.filter((r) => r.ok);
+    if (!oks.length) return '';
+    return `【第 ${t.i + 1} 项：${itemText(job, t)}】\n` + oks.map((r) => `（${r.name}）\n${r.out}`).join('\n\n');
+  }).filter(Boolean).join('\n\n-----\n\n');
+  if (!material) return showSummary(job, head + '<p>还没有成功的结果可以汇总。</p>');
+
+  const clipped = material.length > 60000 ? material.slice(0, 60000) + '\n…（内容过长已截断）' : material;
+  const sumPrompt = (job.meta && job.meta.summaryPrompt) || '请汇总下面所有设备的分析结果。';
+  const topic = (job.meta && job.meta.topic) || '';
+  const userMsg = `${sumPrompt}\n\n${topic ? '【原始问题】\n' + topic + '\n\n' : ''}【各设备结果】\n${clipped}`;
+
+  showSummary(job, head + `<div id="sum-status" class="muted">正在准备主控 AI…</div><pre id="sum-out" class="summary hidden"></pre>
+    <div class="btns"><button class="sm hidden" id="sum-copy">复制</button><button class="sm ghost hidden" id="sum-dl">下载 Markdown</button>
+    <button class="sm ghost" id="sum-raw">只导出原始结果</button></div>`);
+  $('#sum-raw').onclick = () => download(`${job.title}-原始结果.md`, toMarkdown(job), 'text/markdown');
+  try {
+    const eng = await getHostEngine((txt, p) => { const s = $('#sum-status'); if (s) s.textContent = `加载模型：${Math.round((p || 0) * 100)}% ${txt}`; });
+    const s = $('#sum-status'); if (s) s.textContent = `主控 AI（${eng.label()}）正在汇总…`;
+    const text = await eng.chat(job.system, userMsg, { temperature: 0.3, maxTokens: 2048 });
+    if (!S.modal || S.modal.jobId !== job.id) return;
+    $('#sum-status').textContent = `由 ${eng.label()} 汇总`;
+    const out = $('#sum-out'); out.textContent = text; out.classList.remove('hidden');
+    $('#sum-copy').classList.remove('hidden'); $('#sum-dl').classList.remove('hidden');
+    $('#sum-copy').onclick = () => copyText(text);
+    $('#sum-dl').onclick = () => download(`${job.title}-汇总.md`, `# ${job.title} · 汇总\n\n${text}\n\n---\n\n${toMarkdown(job)}`, 'text/markdown');
+  } catch (e) {
+    const s = $('#sum-status');
+    if (s) { s.className = 'bad'; s.textContent = '汇总失败：' + e.message; }
+  }
+}
+
+function toMarkdown(job) {
+  const tasks = tasksOf(job.id);
+  let md = `# ${job.title}\n\n- 类型：${job.kind === 'ai' ? 'AI 分析' : '程序检验'}\n- 创建：${new Date(job.created).toLocaleString()}\n- 份数：${tasks.length}\n`;
+  if (job.meta && job.meta.topic) md += `\n## 问题\n\n${job.meta.topic}\n`;
+  md += '\n## 结果\n';
+  for (const t of tasks) {
+    md += `\n### #${t.i + 1} ${short(itemText(job, t), 100)}\n`;
+    if (!t.results.length) md += '\n（未完成）\n';
+    for (const r of t.results) {
+      md += `\n**${r.name}**（${fmtMs(r.ms)}）${r.ok ? '' : ' ❌'}\n\n`;
+      md += r.ok ? (typeof r.out === 'string' ? r.out : '```json\n' + JSON.stringify(r.out, null, 2) + '\n```') : '错误：' + r.err;
+      md += '\n';
+    }
+  }
+  return md;
+}
+
+// ───────── 发布任务表单 ─────────
+$$('.tab').forEach((b) => b.onclick = () => {
+  $$('.tab').forEach((x) => x.classList.toggle('active', x === b));
+  $('#form-js').classList.toggle('hidden', b.dataset.tab !== 'js');
+  $('#form-ai').classList.toggle('hidden', b.dataset.tab !== 'ai');
+});
+
+// 程序检验
+$('#js-tpl').innerHTML = JS_TEMPLATES.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('');
+function applyJsTpl(id) {
+  const t = JS_TEMPLATES.find((x) => x.id === id);
+  $('#js-title').value = t.title;
+  $('#js-code').value = t.code;
+  $('#js-sum').value = t.summarize || '';
+  $('#js-mode').value = t.mode;
+  $('#js-from').value = t.from ?? 1;
+  $('#js-to').value = t.to ?? 100000;
+  $('#js-chunk').value = t.chunk ?? 10000;
+  $('#js-lines').value = t.lines ?? '';
+  $('#js-count').value = t.count ?? 20;
+  $('#js-timeout').value = t.timeout ?? 60;
+  jsModeShow();
+}
+function jsModeShow() {
+  const m = $('#js-mode').value;
+  $$('[data-mode]').forEach((d) => d.classList.toggle('hidden', d.dataset.mode !== m));
+  jsPreview();
+}
+function jsInputs() {
+  const m = $('#js-mode').value;
+  if (m === 'range') {
+    const from = Math.floor(+$('#js-from').value), to = Math.floor(+$('#js-to').value), chunk = Math.max(1, Math.floor(+$('#js-chunk').value));
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) return [];
+    const out = [];
+    for (let a = from; a <= to && out.length <= 5000; a += chunk) out.push({ from: a, to: Math.min(to, a + chunk - 1) });
+    return out;
+  }
+  if (m === 'lines') {
+    return $('#js-lines').value.split('\n').map((s) => s.trim()).filter(Boolean).map((s) => { try { return JSON.parse(s); } catch { return s; } });
+  }
+  const n = Math.min(5000, Math.max(1, Math.floor(+$('#js-count').value || 1)));
+  return Array.from({ length: n }, (_, i) => ({ i }));
+}
+function jsPreview() {
+  const n = jsInputs().length;
+  $('#js-preview').textContent = n > 5000 ? '超过 5000 份，请把“每份大小”调大' : `将拆成 ${n} 份`;
+}
+$('#js-tpl').onchange = (e) => applyJsTpl(e.target.value);
+$('#js-mode').onchange = jsModeShow;
+['#js-from', '#js-to', '#js-chunk', '#js-lines', '#js-count'].forEach((s) => $(s).addEventListener('input', jsPreview));
+applyJsTpl(JS_TEMPLATES[0].id);
+
+$('#form-js').onsubmit = (e) => {
+  e.preventDefault();
+  const inputs = jsInputs();
+  if (!inputs.length) return toast('没有输入');
+  if (inputs.length > 5000) return toast('一个任务最多 5000 份');
+  const code = $('#js-code').value;
+  try { new Function(code); } catch (err) { return toast('程序有语法错误：' + err.message, 5000); }
+  publish({
+    title: $('#js-title').value.trim() || '程序检验', kind: 'js', code,
+    summarize: $('#js-sum').value,
+    redundancy: +$('#js-red').value || 1,
+    timeout: +$('#js-timeout').value || 60,
+  }, inputs);
+};
+
+// AI 分析
+$('#ai-tpl').innerHTML = AI_TEMPLATES.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('');
+function applyAiTpl(id) {
+  const t = AI_TEMPLATES.find((x) => x.id === id);
+  $('#ai-title').value = t.title;
+  $('#ai-topic').value = t.topic;
+  $('#ai-split').value = t.split;
+  $('#ai-count').value = t.count ?? 5;
+  $('#ai-items').value = t.items;
+  $('#ai-system').value = t.system;
+  $('#ai-prompt').value = t.prompt;
+  $('#ai-sumprompt').value = t.summaryPrompt;
+  $('#ai-maxtok').value = t.maxTokens ?? 1024;
+  aiSplitShow();
+}
+function aiSplitShow() {
+  const sp = $('#ai-split').value;
+  $$('[data-split]').forEach((d) => d.classList.toggle('hidden', (d.dataset.split === 'repeat') !== (sp === 'repeat')));
+  aiPreview();
+}
+function aiInputs() {
+  const sp = $('#ai-split').value;
+  if (sp === 'repeat') return Array.from({ length: Math.min(500, Math.max(1, Math.floor(+$('#ai-count').value || 1))) }, () => '');
+  const raw = $('#ai-items').value.replace(/\r/g, '');
+  const parts = sp === 'blank' ? raw.split(/\n\s*\n/) : raw.split('\n');
+  return parts.map((s) => s.trim()).filter(Boolean);
+}
+function aiPreview() { $('#ai-preview').textContent = `将拆成 ${aiInputs().length} 项`; }
+$('#ai-tpl').onchange = (e) => applyAiTpl(e.target.value);
+$('#ai-split').onchange = aiSplitShow;
+['#ai-items', '#ai-count'].forEach((s) => $(s).addEventListener('input', aiPreview));
+applyAiTpl(AI_TEMPLATES[0].id);
+
+$('#form-ai').onsubmit = (e) => {
+  e.preventDefault();
+  const inputs = aiInputs();
+  if (!inputs.length) return toast('没有拆分项');
+  const topic = $('#ai-topic').value.trim();
+  const tpl = $('#ai-prompt').value;
+  if (!tpl.includes('{{item}}') && $('#ai-split').value !== 'repeat') toast('提示：提示词模板里没有 {{item}}，各项内容不会传给 AI', 4000);
+  publish({
+    title: $('#ai-title').value.trim() || 'AI 分析', kind: 'ai',
+    system: $('#ai-system').value,
+    prompt: tpl.split('{{topic}}').join(topic),
+    temperature: +$('#ai-temp').value,
+    maxTokens: +$('#ai-maxtok').value || 1024,
+    redundancy: +$('#ai-red').value || 1,
+    timeout: +$('#ai-timeout').value || 600,
+    meta: { topic, summaryPrompt: $('#ai-sumprompt').value },
+  }, inputs);
+};
+
+function publish(job, inputs) {
+  if (!S.conn || !S.conn.open) return toast('还没连上服务器，请稍候');
+  const msg = { type: 'addJob', job, inputs };
+  if (JSON.stringify(msg).length > 900000) return toast('任务内容太大（超过 900KB），请减少份数或输入内容', 5000);
+  S.conn.send(msg);
+  toast(`已发布：${job.title}（${inputs.length} 份）`);
+}
+
+// ───────── 主控 AI ─────────
+const hostEngineUI = mountEngineConfig($('#host-engine'), { storeKey: 'qs.hostEngine', title: '汇总用的 AI' });
+
+// ───────── 启动 ─────────
+const qp = new URLSearchParams(location.search);
+if (qp.get('room') && qp.get('key')) {
+  enterRoom(qp.get('room').toUpperCase(), qp.get('key'));
+  history.replaceState(null, '', location.pathname);
+} else {
+  const cur = store.get('qs.current');
+  if (cur && cur.code && cur.key) enterRoom(cur.code, cur.key);
+  else showSetup();
+}

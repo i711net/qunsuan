@@ -1,0 +1,336 @@
+// 群算台 · 节点页（手机 / 电脑通用）
+import { $, esc, store, toast, guessDevice, fmtMs, short, Conn, CLOSE_REASON } from './common.js';
+import { Engine, mountEngineConfig } from './engine.js';
+
+const dev = guessDevice();
+const qp = new URLSearchParams(location.search);
+
+// 每个标签页一个节点 ID（刷新不变；同一台电脑开两个标签页就是两个节点）
+let nid = sessionStorage.getItem('qs.nid');
+if (!nid) { nid = 'n' + Math.random().toString(36).slice(2, 10); sessionStorage.setItem('qs.nid', nid); }
+
+const cfg = store.get('qs.node', {});
+$('#room').value = (qp.get('room') || cfg.room || '').toUpperCase();
+$('#name').value = cfg.name || dev.label + '-' + Math.floor(Math.random() * 90 + 10);
+const cores = navigator.hardwareConcurrency || 2;
+$('#js-conc').value = cfg.jsConc || Math.max(1, Math.min(dev.dev === 'pc' ? 8 : 4, cores - 1));
+$('#ai-conc').value = cfg.aiConc || 1;
+$('#allow-js').checked = cfg.allowJs !== false;
+$('#wake').checked = !!cfg.wake;
+
+function saveCfg() {
+  store.set('qs.node', {
+    room: $('#room').value.trim().toUpperCase(), name: $('#name').value.trim(),
+    jsConc: +$('#js-conc').value, aiConc: +$('#ai-conc').value,
+    allowJs: $('#allow-js').checked, wake: $('#wake').checked,
+  });
+}
+
+// ───────── 状态 ─────────
+let conn = null;
+let engine = null;
+let paused = false;
+const running = new Map(); // id -> {task, ctl}
+const queue = [];
+const outbox = [];
+const stats = { done: 0, fail: 0 };
+
+const jsConc = () => Math.max(1, Math.min(32, Math.floor(+$('#js-conc').value || 1)));
+const aiConc = () => engine && engine.ready ? Math.max(1, Math.min(engine.maxConcurrency, Math.floor(+$('#ai-conc').value || 1))) : 0;
+const conc = (kind) => (kind === 'js' ? ($('#allow-js').checked ? jsConc() : 0) : aiConc());
+const countKind = (kind) => [...running.values()].filter((r) => r.task.kind === kind).length + queue.filter((t) => t.kind === kind).length;
+
+function log(msg, cls = '') {
+  const el = $('#log');
+  const line = document.createElement('div');
+  line.className = cls;
+  line.innerHTML = `<span class="muted">${new Date().toLocaleTimeString()}</span> ${esc(msg)}`;
+  el.prepend(line);
+  while (el.childNodes.length > 200) el.lastChild.remove();
+}
+
+function updateUI() {
+  $('#st-running').textContent = running.size;
+  $('#st-queue').textContent = queue.length;
+  $('#st-done').textContent = stats.done;
+  $('#st-fail').textContent = stats.fail;
+  $('#btn-pause').textContent = paused ? '▶ 继续接任务' : '⏸ 暂停接任务';
+  $('#btn-pause').classList.toggle('primary', paused);
+}
+
+function setConn(state, code) {
+  const map = { open: ['on', '已连接'], connecting: ['wait', '连接中…'], retry: ['wait', '重连中…'], closed: ['off', '已断开'], fatal: ['off', '已断开'] };
+  const [cls, text] = map[state] || ['off', state];
+  $('#conn-dot').className = 'dot ' + cls;
+  $('#conn-text').textContent = text;
+  if (state === 'fatal') {
+    const why = CLOSE_REASON[code] || '连接被关闭';
+    log(why, 'bad');
+    toast(why, 5000);
+    leave();
+  }
+}
+
+// ───────── 连接 ─────────
+function sendHello() {
+  if (!conn) return;
+  const free = (k) => (paused ? 0 : Math.max(0, conc(k) - countKind(k)));
+  conn.send({
+    type: 'hello',
+    name: $('#name').value.trim() || dev.label,
+    dev: dev.dev,
+    engine: engine && engine.ready ? engine.label() : '',
+    paused,
+    caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready) },
+    credit: { js: free('js'), ai: free('ai') },
+    running: [...running.keys(), ...queue.map((t) => t.id)],
+  });
+}
+
+function join() {
+  const room = $('#room').value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{4,10}$/.test(room)) return toast('请输入正确的房间码');
+  saveCfg();
+  if (conn) conn.close();
+  conn = new Conn(() => ({ room, role: 'node', nid }), {
+    onMsg,
+    onStatus: setConn,
+    onOpen: () => {
+      log('已加入房间 ' + room, 'ok');
+      sendHello();
+      while (outbox.length) conn.send(outbox.shift());
+    },
+  });
+  $('#btn-join').classList.add('hidden');
+  $('#btn-leave').classList.remove('hidden');
+  $('#room').disabled = true;
+  applyWake();
+}
+
+function leave() {
+  if (conn) { conn.close(); conn = null; }
+  for (const r of running.values()) { r.ctl.aborted = true; r.ctl.abort && r.ctl.abort(); }
+  queue.length = 0;
+  $('#btn-join').classList.remove('hidden');
+  $('#btn-leave').classList.add('hidden');
+  $('#room').disabled = false;
+  setConn('closed');
+  updateUI();
+}
+
+$('#btn-join').onclick = join;
+$('#btn-leave').onclick = () => { leave(); log('已断开'); };
+
+function onMsg(m) {
+  if (m.type === 'task') onTask(m.task);
+  else if (m.type === 'cancel') onCancel(m.ids || []);
+  else if (m.type === 'error') log('服务端：' + m.message, 'bad');
+}
+
+// ───────── 任务执行 ─────────
+function onTask(task) {
+  if (running.has(task.id) || queue.some((t) => t.id === task.id)) return;
+  if (conc(task.kind) === 0) {
+    sendResult(task, { ok: false, error: '本设备没有启用这项能力' }, 0);
+    return;
+  }
+  if (paused || running.size && [...running.values()].filter((r) => r.task.kind === task.kind).length >= conc(task.kind)) {
+    queue.push(task);
+    updateUI();
+    return;
+  }
+  start(task);
+}
+
+function onCancel(ids) {
+  for (const id of ids) {
+    const qi = queue.findIndex((t) => t.id === id);
+    if (qi >= 0) {
+      const [t] = queue.splice(qi, 1);
+      if (!paused && conn) conn.send({ type: 'credit', [t.kind]: 1 });
+    }
+    const r = running.get(id);
+    if (r) { r.ctl.aborted = true; r.ctl.abort && r.ctl.abort(); log(`#${r.task.i + 1} 已被取消`); }
+  }
+  updateUI();
+}
+
+function sendResult(task, res, ms) {
+  const msg = { type: 'result', taskId: task.id, ok: !!res.ok, output: res.output, error: res.error, ms };
+  if (!conn || !conn.send(msg)) outbox.push(msg);
+}
+
+async function start(task) {
+  const ctl = { aborted: false, abort: null };
+  running.set(task.id, { task, ctl });
+  updateUI();
+  const t0 = performance.now();
+  let res;
+  try {
+    res = task.kind === 'js' ? await runJs(task, ctl) : await runAi(task, ctl);
+  } catch (e) {
+    res = { ok: false, error: String((e && e.message) || e) };
+  }
+  const ms = Math.round(performance.now() - t0);
+  running.delete(task.id);
+  if (!ctl.aborted) {
+    sendResult(task, res, ms);
+    if (res.ok) {
+      stats.done++;
+      const flag = res.output && res.output.pass === false ? '（不通过）' : '';
+      log(`✓ #${task.i + 1} ${task.kind === 'ai' ? 'AI' : '程序'} ${fmtMs(ms)} ${flag} ${short(res.output, 60)}`, flag ? 'warn' : 'ok');
+    } else {
+      stats.fail++;
+      log(`✗ #${task.i + 1} ${res.error}`, 'bad');
+    }
+  }
+  next(task.kind);
+}
+
+function next(kind) {
+  if (!paused) {
+    const qi = queue.findIndex((t) => t.kind === kind);
+    if (qi >= 0) { start(queue.splice(qi, 1)[0]); updateUI(); return; }
+    if (conn && countKind(kind) < conc(kind)) conn.send({ type: 'credit', [kind]: 1 });
+  }
+  updateUI();
+}
+
+// 检验程序在独立 Web Worker 中运行，可超时强制结束
+const WORKER_SRC = `
+self.onmessage = async (e) => {
+  try {
+    const fn = new Function('input', e.data.code + '\\n;if (typeof check !== "function") throw new Error("程序里没有定义 check(input) 函数");\\nreturn check(input);');
+    const out = await fn(e.data.input);
+    self.postMessage({ ok: true, output: out === undefined ? null : JSON.parse(JSON.stringify(out)) });
+  } catch (err) {
+    self.postMessage({ ok: false, error: String((err && err.message) || err) });
+  }
+};`;
+const workerUrl = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+
+function runJs(task, ctl) {
+  return new Promise((resolve) => {
+    const w = new Worker(workerUrl);
+    let finished = false;
+    const done = (r) => { if (finished) return; finished = true; clearTimeout(timer); w.terminate(); resolve(r); };
+    const timer = setTimeout(() => done({ ok: false, error: `超时（${task.timeout} 秒）` }), task.timeout * 1000);
+    ctl.abort = () => done({ ok: false, error: '已取消' });
+    w.onmessage = (e) => done(e.data);
+    w.onerror = (e) => { e.preventDefault(); done({ ok: false, error: e.message || '程序运行出错' }); };
+    w.postMessage({ code: task.code, input: task.input });
+  });
+}
+
+async function runAi(task, ctl) {
+  if (!engine || !engine.ready) return { ok: false, error: 'AI 引擎未加载' };
+  const ac = new AbortController();
+  let timedOut = false;
+  ctl.abort = () => ac.abort();
+  const timer = setTimeout(() => { timedOut = true; ac.abort(); }, task.timeout * 1000);
+  const item = typeof task.input === 'string' ? task.input : JSON.stringify(task.input);
+  const prompt = String(task.prompt || '{{item}}').split('{{item}}').join(item).split('{{index}}').join(String(task.i + 1));
+  log(`→ #${task.i + 1} AI 开始：${short(item || prompt, 40)}`);
+  try {
+    const text = await engine.chat(task.system, prompt, { temperature: task.temperature, maxTokens: task.maxTokens, signal: ac.signal });
+    return { ok: true, output: text };
+  } catch (e) {
+    return { ok: false, error: timedOut ? `超时（${task.timeout} 秒）` : String((e && e.message) || e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ───────── 暂停 / 常亮 ─────────
+$('#btn-pause').onclick = () => {
+  paused = !paused;
+  log(paused ? '已暂停接新任务（进行中的会做完）' : '继续接任务');
+  if (!paused) {
+    for (const kind of ['js', 'ai']) {
+      while (queue.some((t) => t.kind === kind) && [...running.values()].filter((r) => r.task.kind === kind).length < conc(kind)) {
+        const qi = queue.findIndex((t) => t.kind === kind);
+        start(queue.splice(qi, 1)[0]);
+      }
+    }
+  }
+  sendHello();
+  updateUI();
+};
+
+let wakeLock = null;
+async function applyWake() {
+  saveCfg();
+  if (!$('#wake').checked) { if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; } return; }
+  if (!('wakeLock' in navigator)) { log('此浏览器不支持“屏幕常亮”，请在系统设置里延长锁屏时间', 'warn'); return; }
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { log('屏幕常亮失败：' + e.message, 'warn'); }
+}
+$('#wake').onchange = applyWake;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { if ($('#wake').checked && conn) applyWake(); }
+  else if (running.size) log('页面进入后台，计算可能被浏览器暂停', 'warn');
+});
+
+['#js-conc', '#ai-conc', '#allow-js', '#name'].forEach((s) => $(s).addEventListener('change', () => { saveCfg(); sendHello(); }));
+
+// ───────── AI 引擎 ─────────
+const engineUI = mountEngineConfig($('#engine'), { storeKey: 'qs.nodeEngine', title: 'AI 引擎' });
+
+function engineState() {
+  const s = $('#engine-state');
+  if (engine && engine.ready) { s.className = 'small ok'; s.textContent = 'AI：已就绪 · ' + engine.label(); }
+  else { s.className = 'small muted'; s.textContent = 'AI：未启用'; }
+}
+
+async function loadEngine() {
+  const c = engineUI.get();
+  engine = null;
+  engineState();
+  sendHello();
+  if (c.type === 'none') { log('不使用 AI'); return; }
+  const e = new Engine(c);
+  $('#btn-load').disabled = true;
+  $('#load-wrap').classList.remove('hidden');
+  try {
+    await e.init((text, p) => {
+      $('#load-bar').style.width = Math.round((p || 0) * 100) + '%';
+      $('#load-text').textContent = text;
+    });
+    engine = e;
+    if (e.type === 'webllm') $('#ai-conc').value = 1;
+    log('AI 引擎已就绪：' + e.label(), 'ok');
+  } catch (err) {
+    log('AI 引擎加载失败：' + err.message, 'bad');
+    toast('AI 引擎加载失败：' + err.message, 6000);
+  } finally {
+    $('#btn-load').disabled = false;
+    $('#load-wrap').classList.add('hidden');
+    engineState();
+    sendHello();
+  }
+}
+
+$('#btn-load').onclick = loadEngine;
+engineUI.onChange(() => { if (engine) { engine = null; engineState(); sendHello(); log('AI 设置已修改，请重新点“加载 AI 引擎”'); } });
+
+$('#btn-test').onclick = async () => {
+  if (!engine || !engine.ready) return toast('请先加载 AI 引擎');
+  $('#btn-test').disabled = true;
+  const t0 = performance.now();
+  try {
+    const r = await engine.chat('', '用一句话介绍你自己。', { maxTokens: 80 });
+    log(`测试（${fmtMs(Math.round(performance.now() - t0))}）：${r}`, 'ok');
+  } catch (e) {
+    log('测试失败：' + e.message, 'bad');
+  } finally {
+    $('#btn-test').disabled = false;
+  }
+};
+
+// ───────── 启动 ─────────
+engineState();
+updateUI();
+if (!navigator.gpu) log('提示：本浏览器不支持 WebGPU，不能用“浏览器内置模型”，可以用在线 API 或只做程序检验');
+(async () => {
+  if (engineUI.get().type === 'api') await loadEngine(); // 在线 API 不用下载，自动启用
+  if (qp.get('room')) join();
+})();

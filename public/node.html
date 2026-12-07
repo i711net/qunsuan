@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>群算台 · 节点</title>
+<meta name="theme-color" content="#0f172a">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body class="node-page">
+<header class="top">
+  <div class="brand"><span class="logo">⚡</span><b>群算台</b><small>算力节点</small></div>
+  <div class="top-right"><span id="conn-dot" class="dot off"></span><span id="conn-text" class="small muted">未连接</span></div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>加入房间</h2>
+    <div class="row">
+      <label>房间码 <input id="room" maxlength="10" placeholder="例如 K7XQ2M" autocapitalize="characters"></label>
+      <label>设备名称 <input id="name" maxlength="30"></label>
+    </div>
+    <div class="row">
+      <button id="btn-join" class="primary big grow">加入</button>
+      <button id="btn-leave" class="ghost hidden">断开</button>
+    </div>
+  </section>
+
+  <section class="card stats-card">
+    <div class="stats">
+      <div><div class="num" id="st-running">0</div><div class="muted small">进行中</div></div>
+      <div><div class="num" id="st-queue">0</div><div class="muted small">排队</div></div>
+      <div><div class="num ok" id="st-done">0</div><div class="muted small">已完成</div></div>
+      <div><div class="num bad" id="st-fail">0</div><div class="muted small">失败</div></div>
+    </div>
+    <div class="row">
+      <button id="btn-pause" class="grow">⏸ 暂停接任务</button>
+      <label class="chk grow"><input type="checkbox" id="wake"> 保持屏幕常亮</label>
+    </div>
+    <p class="hint" id="bg-hint">手机切到后台或锁屏后浏览器会暂停计算，请让本页保持在前台。</p>
+  </section>
+
+  <section class="card">
+    <h2>本机能力</h2>
+    <label class="chk"><input type="checkbox" id="allow-js" checked> 允许运行主控下发的检验程序（在独立的 Web Worker 里运行）</label>
+    <div class="row">
+      <label>程序并发数 <input id="js-conc" type="number" min="1" max="32"></label>
+      <label>AI 并发数 <input id="ai-conc" type="number" min="1" max="8" value="1"></label>
+    </div>
+    <div id="engine" class="engine"></div>
+    <div class="row">
+      <button id="btn-load" class="grow">加载 AI 引擎</button>
+      <button id="btn-test" class="ghost">测试一句</button>
+    </div>
+    <div id="load-wrap" class="hidden">
+      <div class="bar"><div id="load-bar"></div></div>
+      <div id="load-text" class="small muted"></div>
+    </div>
+    <div id="engine-state" class="small muted">AI：未启用</div>
+  </section>
+
+  <section class="card">
+    <h2>日志</h2>
+    <div id="log" class="log"></div>
+  </section>
+</main>
+
+<script type="module" src="/js/node.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+{
+  // 群算台 —— Cloudflare Worker（含 Durable Object 任务中心 + 静态网页）
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "qunsuan",
+  "main": "src/worker.js",
+  "compatibility_date": "2025-10-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "observability": { "enabled": true }
+}

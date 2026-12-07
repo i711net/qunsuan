@@ -11,7 +11,7 @@ export const WEBLLM_MODELS = [
 ];
 
 export const API_PRESETS = [
-  { id: 'chatanywhere', label: 'ChatAnywhere（免费Key每天约100次）', base: 'https://api.chatanywhere.tech/v1', model: 'gpt-4o-mini', proxy: true },
+  { id: 'chatanywhere', label: 'ChatAnywhere（免费Key每天约100次）', base: 'https://api.chatanywhere.tech/v1', model: 'gpt-4o-mini', proxy: false },
   { id: 'deepseek', label: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', proxy: true },
   { id: 'siliconflow', label: '硅基流动', base: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct', proxy: true },
   { id: 'ollama', label: '本机 Ollama', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', proxy: false },
@@ -20,6 +20,10 @@ export const API_PRESETS = [
 
 const WEBLLM_URL = 'https://esm.run/@mlc-ai/web-llm@0.2.89';
 let webllmMod = null;
+
+function isProxyBlocked(e) {
+  return /客户端IP|client IP|反向代理|reverse proxy|cloudflare/i.test(String((e && e.message) || e));
+}
 
 function cleanText(s) {
   return String(s || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
@@ -96,6 +100,14 @@ export class Engine {
 
   // 读取接口支持的模型列表（OpenAI 兼容的 /models）
   async listModels() {
+    try { return await this._listModels(); }
+    catch (e) {
+      if (this.cfg.proxy && isProxyBlocked(e)) { this.cfg.proxy = false; this.autoDirect = true; return await this._listModels(); }
+      throw e;
+    }
+  }
+
+  async _listModels() {
     const c = this.cfg;
     const url = c.base.replace(/\/+$/, '') + '/models';
     const headers = {};
@@ -139,6 +151,20 @@ export class Engine {
       }
     }
 
+    try {
+      return await this._apiChat(messages, temperature, maxTokens, signal);
+    } catch (e) {
+      // 有些服务（如 ChatAnywhere）拒绝 Cloudflare 服务器的 IP：中转被拒时自动改为浏览器直连再试一次
+      if (this.cfg.proxy && isProxyBlocked(e)) {
+        this.cfg.proxy = false;
+        this.autoDirect = true;
+        return await this._apiChat(messages, temperature, maxTokens, signal);
+      }
+      throw e;
+    }
+  }
+
+  async _apiChat(messages, temperature, maxTokens, signal) {
     const c = this.cfg;
     const url = c.base.replace(/\/+$/, '') + '/chat/completions';
     const headers = { 'Content-Type': 'application/json' };
@@ -153,7 +179,9 @@ export class Engine {
       });
     } catch (e) {
       if (signal && signal.aborted) throw new Error('已取消');
-      throw new Error('网络请求失败（' + e.message + '）。' + (c.proxy ? '' : '如果是跨域问题，请勾选“通过本站中转”；Ollama 需设置 OLLAMA_ORIGINS=*'));
+      throw new Error('网络请求失败（' + e.message + '）。' + (c.proxy ? '' : this.autoDirect
+        ? '这个接口既不允许 Cloudflare 中转，浏览器直连也被拦截（跨域），本网页无法使用它，请换一个 API。'
+        : '如果是跨域问题，请勾选“通过本站中转”；Ollama 需设置 OLLAMA_ORIGINS=*'));
     }
     const text = await r.text();
     let data;
@@ -219,7 +247,7 @@ export function mountEngineConfig(root, { storeKey, title = 'AI 引擎' }) {
   fill();
 
   const PRESET_HINT = {
-    chatanywhere: '在 chatanywhere.tech 控制台“API Keys”里复制 Key（sk- 开头）。免费 Key 每天约 100 次请求，所有用同一个 Key 的设备共用这个额度：每份 AI 任务算 1 次，一份完整报告约 6 次。免费 Key 支持 gpt-4o-mini、gpt-5 系列、deepseek 等，点“获取可用模型列表”查看准确名称。',
+    chatanywhere: '不要勾“通过本站中转”（ChatAnywhere 禁止 Cloudflare 服务器访问，必须由手机/电脑直连）。在 chatanywhere.tech 控制台“API Keys”里复制 Key（sk- 开头）。免费 Key 每天约 100 次请求，所有用同一个 Key 的设备共用这个额度：每份 AI 任务算 1 次，一份完整报告约 6 次。免费 Key 支持 gpt-4o-mini、gpt-5 系列、deepseek 等，点“获取可用模型列表”查看准确名称。',
     deepseek: '在 platform.deepseek.com 申请 Key，按量付费。',
     ollama: '先设置环境变量 OLLAMA_ORIGINS=* 再启动 Ollama。只能在装了 Ollama 的那台电脑上用。',
   };

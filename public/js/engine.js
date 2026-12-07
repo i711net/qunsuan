@@ -11,6 +11,7 @@ export const WEBLLM_MODELS = [
 ];
 
 export const API_PRESETS = [
+  { id: 'chatanywhere', label: 'ChatAnywhere（免费Key每天约100次）', base: 'https://api.chatanywhere.tech/v1', model: 'gpt-4o-mini', proxy: true },
   { id: 'deepseek', label: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', proxy: true },
   { id: 'siliconflow', label: '硅基流动', base: 'https://api.siliconflow.cn/v1', model: 'Qwen/Qwen2.5-7B-Instruct', proxy: true },
   { id: 'ollama', label: '本机 Ollama', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', proxy: false },
@@ -93,6 +94,24 @@ export class Engine {
     this.ready = true;
   }
 
+  // 读取接口支持的模型列表（OpenAI 兼容的 /models）
+  async listModels() {
+    const c = this.cfg;
+    const url = c.base.replace(/\/+$/, '') + '/models';
+    const headers = {};
+    if (c.key) headers.Authorization = 'Bearer ' + c.key;
+    let fetchUrl = url;
+    if (c.proxy) { fetchUrl = '/api/proxy'; headers['x-target'] = url; }
+    let r;
+    try { r = await fetch(fetchUrl, { headers }); }
+    catch (e) { throw new Error('网络请求失败（' + e.message + '）' + (c.proxy ? '' : '，可以勾选“通过本站中转”再试')); }
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error(`返回的不是 JSON（${r.status}）`); }
+    if (!r.ok) throw new Error((data.error && (data.error.message || data.error)) || `接口错误 ${r.status}`);
+    return (data.data || []).map((m) => m.id).filter(Boolean).sort();
+  }
+
   async chat(system, user, { temperature = 0.7, maxTokens = 1024, signal } = {}) {
     if (!this.ready) throw new Error('AI 引擎还没加载');
     const messages = [];
@@ -139,7 +158,12 @@ export class Engine {
     const text = await r.text();
     let data;
     try { data = JSON.parse(text); } catch { throw new Error(`接口返回的不是 JSON（${r.status}）：${text.slice(0, 200)}`); }
-    if (!r.ok) throw new Error((data.error && (data.error.message || data.error)) || `接口错误 ${r.status}`);
+    if (!r.ok) {
+      const em = (data.error && (data.error.message || data.error)) || `接口错误 ${r.status}`;
+      if (r.status === 429 || /limit|quota|额度|次数/i.test(String(em))) throw new Error('API 额度或频率已用完：' + em);
+      if (r.status === 401) throw new Error('API Key 无效：' + em);
+      throw new Error(em);
+    }
     const msg = data.choices && data.choices[0] && data.choices[0].message;
     return cleanText(msg && msg.content);
   }
@@ -170,7 +194,10 @@ export function mountEngineConfig(root, { storeKey, title = 'AI 引擎' }) {
       </label>
       <label>接口地址 <input data-k="base" placeholder="https://xxx/v1"></label>
       <label>API Key <input data-k="key" type="password" placeholder="Ollama 可留空" autocomplete="off"></label>
-      <label>模型名 <input data-k="apiModel" placeholder="例如 deepseek-chat"></label>
+      <label>模型名 <input data-k="apiModel" list="ml-${storeKey}" placeholder="例如 deepseek-chat"></label>
+      <datalist id="ml-${storeKey}"></datalist>
+      <div class="row"><button type="button" class="sm ghost" data-act="models">获取可用模型列表</button><span class="small muted" data-models-msg></span></div>
+      <p class="hint" data-preset-hint></p>
       <label class="chk"><input type="checkbox" data-k="proxy"> 通过本站中转（解决跨域；Ollama 不要勾）</label>
       <p class="hint">Key 只保存在这台设备的浏览器里。勾选中转时，请求会经过你自己部署的 Worker 转发，服务器不保存。</p>
     </div>`;
@@ -191,6 +218,27 @@ export function mountEngineConfig(root, { storeKey, title = 'AI 引擎' }) {
   }
   fill();
 
+  const PRESET_HINT = {
+    chatanywhere: '在 chatanywhere.tech 控制台“API Keys”里复制 Key（sk- 开头）。免费 Key 每天约 100 次请求，所有用同一个 Key 的设备共用这个额度：每份 AI 任务算 1 次，一份完整报告约 6 次。免费 Key 支持 gpt-4o-mini、gpt-5 系列、deepseek 等，点“获取可用模型列表”查看准确名称。',
+    deepseek: '在 platform.deepseek.com 申请 Key，按量付费。',
+    ollama: '先设置环境变量 OLLAMA_ORIGINS=* 再启动 Ollama。只能在装了 Ollama 的那台电脑上用。',
+  };
+  function hint() { const h = root.querySelector('[data-preset-hint]'); if (h) h.textContent = PRESET_HINT[cfg.preset] || ''; }
+  hint();
+  root.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act="models"]');
+    if (!b) return;
+    const msg = root.querySelector('[data-models-msg]');
+    b.disabled = true; msg.textContent = '读取中…';
+    try {
+      const list = await new Engine({ ...cfg, type: 'api' }).listModels();
+      root.querySelector('datalist').innerHTML = list.map((m) => `<option value="${esc(m)}">`).join('');
+      msg.textContent = `共 ${list.length} 个模型，点“模型名”输入框即可选择`;
+    } catch (err) {
+      msg.textContent = '获取失败：' + err.message;
+    } finally { b.disabled = false; }
+  });
+
   root.addEventListener('change', (e) => {
     const el = e.target.closest('[data-k]');
     if (!el) return;
@@ -201,6 +249,7 @@ export function mountEngineConfig(root, { storeKey, title = 'AI 引擎' }) {
       if (p && p.id !== 'custom') { cfg.base = p.base; cfg.apiModel = p.model; cfg.proxy = p.proxy; }
       fill();
     }
+    hint();
     show();
     store.set(storeKey, cfg);
     listeners.forEach((f) => f({ ...cfg }));

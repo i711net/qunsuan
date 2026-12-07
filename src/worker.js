@@ -59,7 +59,7 @@ export default {
       return env.ROOMS.get(env.ROOMS.idFromName(code)).fetch(request);
     }
 
-    if (p === '/api/proxy' && request.method === 'POST') return proxy(request);
+    if (p === '/api/proxy' && (request.method === 'POST' || request.method === 'GET')) return proxy(request);
     if (p === '/api/health') return json({ ok: true, time: Date.now() });
 
     return env.ASSETS.fetch(request);
@@ -74,14 +74,18 @@ async function proxy(request) {
   } catch {
     return json({ error: { message: 'x-target 地址无效' } }, 400);
   }
-  if (target.protocol !== 'https:' || !/\/chat\/completions$/.test(target.pathname)) {
-    return json({ error: { message: '中转只允许 https 的 /chat/completions 地址' } }, 400);
+  const isChat = /\/chat\/completions$/.test(target.pathname);
+  const isModels = /\/models$/.test(target.pathname);
+  if (target.protocol !== 'https:' || !(isChat || isModels)) {
+    return json({ error: { message: '中转只允许 https 的 /chat/completions 和 /models 地址' } }, 400);
   }
   const headers = new Headers({ 'content-type': 'application/json' });
   const auth = request.headers.get('authorization');
   if (auth) headers.set('authorization', auth);
   try {
-    const r = await fetch(target.toString(), { method: 'POST', headers, body: request.body });
+    const r = isChat
+      ? await fetch(target.toString(), { method: 'POST', headers, body: request.body })
+      : await fetch(target.toString(), { method: 'GET', headers });
     return new Response(r.body, {
       status: r.status,
       headers: { 'content-type': r.headers.get('content-type') || 'application/json' },

@@ -81,7 +81,7 @@ function sendHello() {
     dev: dev.dev,
     engine: engine && engine.ready ? engine.label() : '',
     paused,
-    caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready) },
+    caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready), big: !!(engine && engine.ready && engine.type === 'api') },
     credit: { js: free('js'), ai: free('ai') },
     running: [...running.keys(), ...queue.map((t) => t.id)],
   });

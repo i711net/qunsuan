@@ -173,6 +173,7 @@ function render() {
   renderDevices();
   renderJobs();
   if (S.modal && S.modal.kind === 'results') renderResults();
+  checkSummaryWait();
 }
 
 function renderDevices() {
@@ -383,7 +384,7 @@ async function summarize(job) {
     return;
   }
 
-  // AI 任务：交给主控 AI 汇总
+  // AI 任务：主控 AI 汇总，或交给在线设备的 AI 汇总
   const material = tasks.map((t) => {
     const oks = t.results.filter((r) => r.ok);
     if (!oks.length) return '';
@@ -391,29 +392,95 @@ async function summarize(job) {
   }).filter(Boolean).join('\n\n-----\n\n');
   if (!material) return showSummary(job, head + '<p>还没有成功的结果可以汇总。</p>');
 
-  const clipped = material.length > 60000 ? material.slice(0, 60000) + '\n…（内容过长已截断）' : material;
+  showSummary(job, head + `
+    <div class="btns" style="margin-top:0">
+      <button class="sm" id="sum-host">用主控 AI 汇总</button>
+      <button class="sm" id="sum-dev">交给在线设备的 AI 汇总</button>
+      <button class="sm ghost" id="sum-raw">只导出原始结果</button>
+    </div>
+    <div id="sum-status" class="muted mt"></div><pre id="sum-out" class="summary hidden"></pre>
+    <div class="btns"><button class="sm hidden" id="sum-copy">复制</button><button class="sm ghost hidden" id="sum-dl">下载 Markdown</button></div>`);
+  $('#sum-raw').onclick = () => download(`${job.title}-原始结果.md`, toMarkdown(job), 'text/markdown');
+  $('#sum-host').onclick = () => summaryByHost(job, material);
+  $('#sum-dev').onclick = () => summaryByDevice(job, material);
+
+  if (hostEngineUI.get().type !== 'none') summaryByHost(job, material);
+  else if (S.devices.some((d) => d.caps.ai && !d.paused)) summaryByDevice(job, material);
+  else sumStatus('主控页没有设置 AI，也没有能运行 AI 的在线设备。请在页面底部“主控 AI”里选择引擎，或让一台设备加载 AI 引擎。', 'bad');
+}
+
+function sumStatus(text, cls = 'muted') {
+  const s = $('#sum-status');
+  if (s) { s.className = cls + ' mt'; s.textContent = text; }
+}
+
+function summaryMessage(job, material, maxChars) {
+  const clipped = material.length > maxChars ? material.slice(0, maxChars) + '\n…（内容过长，后面部分已截断）' : material;
   const sumPrompt = (job.meta && job.meta.summaryPrompt) || '请汇总下面所有设备的分析结果。';
   const topic = (job.meta && job.meta.topic) || '';
-  const userMsg = `${sumPrompt}\n\n${topic ? '【原始问题】\n' + topic + '\n\n' : ''}【各设备结果】\n${clipped}`;
+  return `${sumPrompt}\n\n${topic ? '【原始问题】\n' + topic + '\n\n' : ''}【各设备结果】\n${clipped}`;
+}
 
-  showSummary(job, head + `<div id="sum-status" class="muted">正在准备主控 AI…</div><pre id="sum-out" class="summary hidden"></pre>
-    <div class="btns"><button class="sm hidden" id="sum-copy">复制</button><button class="sm ghost hidden" id="sum-dl">下载 Markdown</button>
-    <button class="sm ghost" id="sum-raw">只导出原始结果</button></div>`);
-  $('#sum-raw').onclick = () => download(`${job.title}-原始结果.md`, toMarkdown(job), 'text/markdown');
+function showSummaryText(job, text, by) {
+  if (!S.modal || S.modal.jobId !== job.id) return;
+  S.modal.waitFor = null;
+  sumStatus('由 ' + by + ' 汇总', 'ok');
+  const out = $('#sum-out'); out.textContent = text; out.classList.remove('hidden');
+  $('#sum-copy').classList.remove('hidden'); $('#sum-dl').classList.remove('hidden');
+  $('#sum-copy').onclick = () => copyText(text);
+  $('#sum-dl').onclick = () => download(`${job.title}-汇总.md`, `# ${job.title} · 汇总\n\n${text}\n\n---\n\n${toMarkdown(job)}`, 'text/markdown');
+}
+
+async function summaryByHost(job, material) {
+  if (hostEngineUI.get().type === 'none') return sumStatus('请先在页面底部“主控 AI”里选择一个引擎，或点“交给在线设备的 AI 汇总”。', 'bad');
+  $('#sum-out').classList.add('hidden');
+  sumStatus('正在准备主控 AI…');
   try {
-    const eng = await getHostEngine((txt, p) => { const s = $('#sum-status'); if (s) s.textContent = `加载模型：${Math.round((p || 0) * 100)}% ${txt}`; });
-    const s = $('#sum-status'); if (s) s.textContent = `主控 AI（${eng.label()}）正在汇总…`;
-    const text = await eng.chat(job.system, userMsg, { temperature: 0.3, maxTokens: 2048 });
-    if (!S.modal || S.modal.jobId !== job.id) return;
-    $('#sum-status').textContent = `由 ${eng.label()} 汇总`;
-    const out = $('#sum-out'); out.textContent = text; out.classList.remove('hidden');
-    $('#sum-copy').classList.remove('hidden'); $('#sum-dl').classList.remove('hidden');
-    $('#sum-copy').onclick = () => copyText(text);
-    $('#sum-dl').onclick = () => download(`${job.title}-汇总.md`, `# ${job.title} · 汇总\n\n${text}\n\n---\n\n${toMarkdown(job)}`, 'text/markdown');
+    const eng = await getHostEngine((txt, p) => sumStatus(`加载模型 ${Math.round((p || 0) * 100)}%：${txt}`));
+    sumStatus(`主控 AI（${eng.label()}）正在汇总…`);
+    const text = await eng.chat(job.system, summaryMessage(job, material, eng.maxInputChars), { temperature: 0.3, maxTokens: 2048 });
+    showSummaryText(job, text, '主控 AI · ' + eng.label());
   } catch (e) {
-    const s = $('#sum-status');
-    if (s) { s.className = 'bad'; s.textContent = '汇总失败：' + e.message; }
+    hostEngine = null;
+    const canDev = S.devices.some((d) => d.caps.ai && !d.paused);
+    sumStatus('主控 AI 汇总失败：' + e.message + (canDev ? '\n→ 可以点上面的“交给在线设备的 AI 汇总”。' : ''), 'bad');
   }
+}
+
+function summaryByDevice(job, material) {
+  const aiDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
+  if (!aiDevs.length) return sumStatus('没有能运行 AI 的在线设备。请让一台设备在节点页加载 AI 引擎。', 'bad');
+  if (!S.conn || !S.conn.open) return sumStatus('还没连上服务器', 'bad');
+  const hasApi = aiDevs.some((d) => d.caps.big);
+  const msg = summaryMessage(job, material, hasApi ? 60000 : 5000);
+  $('#sum-out').classList.add('hidden');
+  S.modal.waitFor = { since: Date.now() };
+  S.conn.send({
+    type: 'addJob',
+    job: {
+      title: '汇总 · ' + job.title, kind: 'ai', system: job.system, prompt: msg,
+      temperature: 0.3, maxTokens: 2048, redundancy: 1, timeout: 900,
+      meta: { summaryOf: job.id, bigctx: true, topic: (job.meta && job.meta.topic) || '' },
+    },
+    inputs: [''],
+  });
+  sumStatus(`已交给在线设备处理${hasApi ? '（优先用在线 API 的设备）' : '（只有浏览器小模型设备，内容已截短）'}，请稍候…`);
+}
+
+// 等设备汇总结果回来
+function checkSummaryWait() {
+  const m = S.modal;
+  if (!m || m.kind !== 'summary' || !m.waitFor) return;
+  const sj = [...S.jobs.values()].filter((j) => j.meta && j.meta.summaryOf === m.jobId && j.created >= m.waitFor.since - 10000).sort((a, b) => b.created - a.created)[0];
+  if (!sj) return;
+  const t = tasksOf(sj.id)[0];
+  if (!t) return;
+  const job = S.jobs.get(m.jobId);
+  if (t.done) {
+    const g = t.results.find((r) => r.ok);
+    if (g) showSummaryText(job, g.out, '设备 ' + g.name);
+    else { m.waitFor = null; sumStatus('设备汇总失败：' + (t.results[0] && t.results[0].err), 'bad'); }
+  } else if (Object.keys(t.assigned).length) sumStatus('设备正在汇总…');
 }
 
 function toMarkdown(job) {

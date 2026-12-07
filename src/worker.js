@@ -318,7 +318,7 @@ export class Room extends DurableObject {
         att.dev = String(m.dev || '').slice(0, 20);
         att.engine = String(m.engine || '').slice(0, 80);
         att.paused = !!m.paused;
-        att.caps = { js: !!(m.caps && m.caps.js), ai: !!(m.caps && m.caps.ai) };
+        att.caps = { js: !!(m.caps && m.caps.js), ai: !!(m.caps && m.caps.ai), big: !!(m.caps && m.caps.big) };
         att.credit = { js: clampInt(m.credit && m.credit.js, 0, 64, 0), ai: clampInt(m.credit && m.credit.ai, 0, 16, 0) };
         ws.serializeAttachment(att);
 
@@ -409,6 +409,8 @@ export class Room extends DurableObject {
     }
     if (!pending.js.length && !pending.ai.length) return;
 
+    // 需要长上下文的任务（例如汇总），有在线 API 设备时只派给它们
+    const hasBig = socks.some((s) => s.att.caps.ai && s.att.caps.big);
     const now = Date.now();
     let progress = true;
     while (progress) {
@@ -417,7 +419,12 @@ export class Room extends DurableObject {
         for (const kind of ['js', 'ai']) {
           if (s.att.credit[kind] <= 0 || !s.att.caps[kind]) continue;
           const list = pending[kind];
-          const idx = list.findIndex((t) => !t.assigned[s.att.id] && !t.results.some((r) => r.node === s.att.id));
+          const idx = list.findIndex((t) => {
+            if (t.assigned[s.att.id] || t.results.some((r) => r.node === s.att.id)) return false;
+            const j = this.jobs.get(t.jobId);
+            if (hasBig && j.meta && j.meta.bigctx && !s.att.caps.big) return false;
+            return true;
+          });
           if (idx < 0) continue;
           const t = list[idx];
           t.assigned[s.att.id] = now;

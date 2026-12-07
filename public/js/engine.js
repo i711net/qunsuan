@@ -32,6 +32,8 @@ export class Engine {
   }
   get type() { return this.cfg.type; }
   get maxConcurrency() { return this.type === 'webllm' ? 1 : 8; }
+  // 一次能塞进去的大约字数（浏览器小模型上下文短）
+  get maxInputChars() { return this.type === 'webllm' ? 5000 : 60000; }
 
   label() {
     const c = this.cfg;
@@ -50,25 +52,38 @@ export class Engine {
         throw new Error('此浏览器不支持 WebGPU。电脑请用新版 Chrome/Edge；iPhone 需要 iOS 26 以上的 Safari；安卓用新版 Chrome。也可以改用“在线 API”。');
       }
       onProgress && onProgress('正在加载 WebLLM 程序库…', 0);
-      if (!webllmMod) webllmMod = await import(WEBLLM_URL);
-      let appConfig = webllmMod.prebuiltAppConfig;
-      if (c.mirror) {
-        appConfig = {
-          ...appConfig,
-          model_list: appConfig.model_list.map((m) => ({
-            ...m,
-            model: m.model.replace('https://huggingface.co/', 'https://hf-mirror.com/'),
-            model_lib: m.model_lib.replace(
-              'https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/main/',
-              'https://cdn.jsdelivr.net/gh/mlc-ai/binary-mlc-llm-libs@main/'
-            ),
-          })),
-        };
+      if (!webllmMod) {
+        try { webllmMod = await import(WEBLLM_URL); }
+        catch (e) { throw new Error('加载 WebLLM 程序库失败（需要能访问 esm.run / cdn.jsdelivr.net）：' + e.message); }
       }
-      this.llm = await webllmMod.CreateMLCEngine(c.model, {
-        appConfig,
-        initProgressCallback: (r) => onProgress && onProgress(r.text, r.progress),
+      const base = webllmMod.prebuiltAppConfig;
+      const cfgFor = (mirror) => !mirror ? base : {
+        ...base,
+        model_list: base.model_list.map((m) => ({
+          ...m,
+          model: m.model.replace('https://huggingface.co/', 'https://hf-mirror.com/'),
+          model_lib: m.model_lib.replace(
+            'https://raw.githubusercontent.com/mlc-ai/binary-mlc-llm-libs/main/',
+            'https://cdn.jsdelivr.net/gh/mlc-ai/binary-mlc-llm-libs@main/'
+          ),
+        })),
+      };
+      const load = (mirror) => webllmMod.CreateMLCEngine(c.model, {
+        appConfig: cfgFor(mirror),
+        initProgressCallback: (r) => onProgress && onProgress((mirror ? '[镜像] ' : '[原站] ') + r.text, r.progress),
       });
+      const isNet = (e) => /fetch|network|load failed|cors|404|403|timed? ?out/i.test(String((e && e.message) || e));
+      try {
+        this.llm = await load(!!c.mirror);
+      } catch (e1) {
+        if (!isNet(e1)) throw new Error('模型加载失败：' + ((e1 && e1.message) || e1));
+        onProgress && onProgress(`下载失败（${e1.message}），改用${c.mirror ? ' huggingface 原站' : '国内镜像'}重试…`, 0);
+        try {
+          this.llm = await load(!c.mirror);
+        } catch (e2) {
+          throw new Error(`模型下载失败：国内镜像和 huggingface 原站都连不上（${e2.message}）。可以开代理后重试，或者改用“在线 API”。`);
+        }
+      }
     } else if (c.type === 'api') {
       if (!c.base) throw new Error('请填写接口地址');
       if (!c.apiModel) throw new Error('请填写模型名');
@@ -91,7 +106,13 @@ export class Engine {
         signal.addEventListener('abort', onAbort);
       }
       try {
-        const r = await this.llm.chat.completions.create({ messages, temperature, max_tokens: maxTokens });
+        let r;
+        try {
+          r = await this.llm.chat.completions.create({ messages, temperature, max_tokens: maxTokens });
+        } catch (e) {
+          if (/context|window|exceed|prompt.*long/i.test(String(e && e.message))) throw new Error('输入内容太长，超出浏览器小模型的上下文长度：' + e.message);
+          throw e;
+        }
         if (signal && signal.aborted) throw new Error('已取消');
         return cleanText(r.choices[0].message.content);
       } finally {

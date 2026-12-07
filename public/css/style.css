@@ -153,3 +153,23 @@ pre.summary { font-size: 14px; line-height: 1.7; max-height: none; }
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 #sum-status { white-space: pre-wrap; }
+
+/* 节点状态条 */
+.banner { border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; font-size: 15.5px; font-weight: 600; line-height: 1.6; }
+.banner small { font-weight: 400; font-size: 13px; opacity: .9; }
+.banner.idle { background: #e2e8f0; color: #334155; }
+.banner.ready { background: #dcfce7; color: #14532d; }
+.banner.busy { background: #dbeafe; color: #1e3a8a; }
+.banner.warn { background: #fef3c7; color: #78350f; }
+.current { display: flex; flex-direction: column; gap: 6px; }
+.cur-item { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 14px; }
+.dev-cur { font-size: 12.5px; color: #1e40af; margin-top: 2px; }
+.job-desc { font-size: 13px; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobno { font-family: ui-monospace, Consolas, monospace; color: var(--muted); }
+/* 嵌在主控页里的本机节点 */
+body.embed { background: transparent; }
+body.embed .top, body.embed #join-card { display: none; }
+body.embed main { padding: 0; max-width: none; }
+body.embed .card { box-shadow: none; border: 1px solid var(--line); }
+body.embed .log { max-height: 160px; }
+.local-frame { width: 100%; height: 640px; border: 0; border-radius: 10px; background: var(--bg); }

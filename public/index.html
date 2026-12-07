@@ -53,7 +53,8 @@
               <button id="btn-copy-link" class="sm">复制</button>
             </div>
             <div class="btns">
-              <a id="btn-self-node" class="button sm" target="_blank">本机也加入算力</a>
+              <button id="btn-local" class="sm primary">本机也参与计算</button>
+              <a id="btn-self-node" class="button sm ghost" target="_blank">在新标签页打开节点</a>
               <button id="btn-copy-key" class="ghost sm">复制主控密钥</button>
             </div>
             <p class="hint">手机扫码或打开链接即可加入。手机请保持页面在前台、屏幕常亮。</p>
@@ -68,6 +69,13 @@
       </section>
     </div>
 
+    <!-- 本机算力（主控页内嵌一个节点） -->
+    <section id="local-card" class="card hidden">
+      <h2>本机算力 <span class="muted small">（这台电脑也作为一台设备参与计算）</span>
+        <button id="btn-local-stop" class="sm ghost" style="margin-left:auto">停止本机计算</button></h2>
+      <iframe id="local-frame" class="local-frame" allow="screen-wake-lock; local-network-access"></iframe>
+    </section>
+
     <!-- 新建任务 -->
     <section class="card">
       <h2>发布任务</h2>
@@ -80,7 +88,7 @@
         <div class="row">
           <label class="grow">模板 <select id="js-tpl"></select></label>
         </div>
-        <label>任务名称 <input id="js-title"></label>
+        <label>任务名称（结果、导出文件都用这个名字）<input id="js-title"></label>
         <label>检验程序（每台设备运行 <code>check(input)</code>）
           <textarea id="js-code" class="code-area" rows="14" spellcheck="false"></textarea>
         </label>
@@ -116,7 +124,7 @@
 
       <form id="form-ai" class="tabpane hidden">
         <div class="row"><label class="grow">模板 <select id="ai-tpl"></select></label></div>
-        <label>任务名称 <input id="ai-title"></label>
+        <label>任务名称（默认按主题自动生成，可改）<input id="ai-title"></label>
         <label>主题 / 待检验的问题（填入提示词的 <code>{{topic}}</code>）<textarea id="ai-topic" rows="3"></textarea></label>
         <div class="row">
           <label>拆分方式

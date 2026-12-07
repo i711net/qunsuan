@@ -229,8 +229,10 @@ export class Room extends DurableObject {
         if (!inputs.length) throw new Error('任务没有任何输入');
         if (kind === 'js' && !String(j.code || '').includes('check')) throw new Error('程序里需要定义 check(input) 函数');
         const id = Date.now().toString(36) + rand(3).toLowerCase();
+        this.meta.seq = (this.meta.seq || 0) + 1;
+        await this.ctx.storage.put('meta', this.meta);
         const job = {
-          id, kind,
+          id, kind, no: this.meta.seq,
           title: String(j.title || '未命名任务').slice(0, 80),
           code: kind === 'js' ? String(j.code || '').slice(0, 60000) : '',
           summarize: String(j.summarize || '').slice(0, 20000),
@@ -337,6 +339,7 @@ export class Room extends DurableObject {
           }
         }
         if (cancel.length) ws.send(JSON.stringify({ type: 'cancel', ids: cancel }));
+        this.pushPending(true, ws);
         this.devDirty = true;
         this.dispatch();
         break;
@@ -446,6 +449,7 @@ export class Room extends DurableObject {
     const j = this.jobs.get(t.jobId);
     return {
       id: t.id, jobId: t.jobId, i: t.i, kind: j.kind, input: t.input,
+      title: j.title, no: j.no || 0, total: j.total,
       code: j.code, system: j.system, prompt: j.prompt,
       timeout: j.timeout, temperature: j.temperature, maxTokens: j.maxTokens,
     };
@@ -467,10 +471,18 @@ export class Room extends DurableObject {
 
   deviceList() {
     const runningBy = {};
-    for (const t of this.tasks.values()) for (const nid of Object.keys(t.assigned)) runningBy[nid] = (runningBy[nid] || 0) + 1;
+    const curBy = {};
+    for (const t of this.tasks.values()) {
+      for (const [nid, at] of Object.entries(t.assigned)) {
+        runningBy[nid] = (runningBy[nid] || 0) + 1;
+        const j = this.jobs.get(t.jobId);
+        const arr = (curBy[nid] = curBy[nid] || []);
+        if (arr.length < 3 && j) arr.push({ no: j.no || 0, title: j.title, i: t.i, at });
+      }
+    }
     return this.openNodes(true).map(({ att }) => ({
       id: att.id, name: att.name, dev: att.dev, engine: att.engine, caps: att.caps, paused: att.paused,
-      done: att.done, fail: att.fail, running: runningBy[att.id] || 0, joined: att.joined,
+      done: att.done, fail: att.fail, running: runningBy[att.id] || 0, cur: curBy[att.id] || [], joined: att.joined,
     }));
   }
 
@@ -479,6 +491,29 @@ export class Room extends DurableObject {
     const list = [...this.tasks.values()];
     for (let i = 0; i < list.length; i += 300) this.send(ws, { type: 'tasks', list: list.slice(i, i + 300) });
     this.send(ws, { type: 'devices', list: this.deviceList() });
+  }
+
+  // 告诉所有节点：房间里还有多少任务在等（节点据此提示“需要加载 AI 引擎”等）
+  pendingInfo() {
+    const p = { js: 0, ai: 0, jobs: [] };
+    const seen = new Set();
+    for (const t of this.tasks.values()) {
+      if (t.done) continue;
+      const j = this.jobs.get(t.jobId);
+      if (!j || j.paused) continue;
+      p[j.kind]++;
+      if (!seen.has(j.id) && p.jobs.length < 5) { seen.add(j.id); p.jobs.push({ no: j.no || 0, title: j.title, kind: j.kind }); }
+    }
+    return p;
+  }
+  pushPending(force = false, ws = null) {
+    const p = this.pendingInfo();
+    const key = JSON.stringify(p);
+    if (!force && key === this.lastPending) return;
+    this.lastPending = key;
+    const msg = JSON.stringify({ type: 'room', pending: p });
+    const targets = ws ? [ws] : this.openNodes(false).map((s) => s.ws);
+    for (const w of targets) { try { w.send(msg); } catch {} }
   }
 
   async flush() {
@@ -493,6 +528,7 @@ export class Room extends DurableObject {
       }
       for (let i = 0; i < list.length; i += 300) this.toHosts({ type: 'tasks', list: list.slice(i, i + 300) });
     }
+    this.pushPending();
     if (this.devDirty) {
       this.devDirty = false;
       this.toHosts({ type: 'devices', list: this.deviceList() });

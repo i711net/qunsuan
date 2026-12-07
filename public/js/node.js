@@ -4,6 +4,8 @@ import { Engine, mountEngineConfig } from './engine.js';
 
 const dev = guessDevice();
 const qp = new URLSearchParams(location.search);
+const EMBED = qp.get('embed') === '1';
+if (EMBED) document.body.classList.add('embed');
 
 // 每个标签页一个节点 ID（刷新不变；同一台电脑开两个标签页就是两个节点）
 let nid = sessionStorage.getItem('qs.nid');
@@ -11,7 +13,7 @@ if (!nid) { nid = 'n' + Math.random().toString(36).slice(2, 10); sessionStorage.
 
 const cfg = store.get('qs.node', {});
 $('#room').value = (qp.get('room') || cfg.room || '').toUpperCase();
-$('#name').value = cfg.name || dev.label + '-' + Math.floor(Math.random() * 90 + 10);
+$('#name').value = EMBED ? (cfg.hostName || '主控电脑') : (cfg.name || dev.label + '-' + Math.floor(Math.random() * 90 + 10));
 const cores = navigator.hardwareConcurrency || 2;
 $('#js-conc').value = cfg.jsConc || Math.max(1, Math.min(dev.dev === 'pc' ? 8 : 4, cores - 1));
 $('#ai-conc').value = cfg.aiConc || 1;
@@ -19,8 +21,11 @@ $('#allow-js').checked = cfg.allowJs !== false;
 $('#wake').checked = !!cfg.wake;
 
 function saveCfg() {
+  const old = store.get('qs.node', {});
   store.set('qs.node', {
-    room: $('#room').value.trim().toUpperCase(), name: $('#name').value.trim(),
+    ...old,
+    room: $('#room').value.trim().toUpperCase(),
+    [EMBED ? 'hostName' : 'name']: $('#name').value.trim(),
     jsConc: +$('#js-conc').value, aiConc: +$('#ai-conc').value,
     allowJs: $('#allow-js').checked, wake: $('#wake').checked,
   });
@@ -34,6 +39,8 @@ const running = new Map(); // id -> {task, ctl}
 const queue = [];
 const outbox = [];
 const stats = { done: 0, fail: 0 };
+let pending = { js: 0, ai: 0, jobs: [] };
+let joined = false;
 
 const jsConc = () => Math.max(1, Math.min(32, Math.floor(+$('#js-conc').value || 1)));
 const aiConc = () => engine && engine.ready ? Math.max(1, Math.min(engine.maxConcurrency, Math.floor(+$('#ai-conc').value || 1))) : 0;
@@ -49,7 +56,47 @@ function log(msg, cls = '') {
   while (el.childNodes.length > 200) el.lastChild.remove();
 }
 
+function setBanner(cls, html) {
+  const b = $('#banner');
+  b.className = 'banner ' + cls;
+  b.innerHTML = html;
+}
+
+function refreshBanner() {
+  const aiReady = !!(engine && engine.ready);
+  const jsOn = $('#allow-js').checked;
+  const can = `可接：程序检验 ${jsOn ? '✅' : '❌'} · AI 分析 ${aiReady ? '✅' : '❌'}`;
+  if (!joined || !conn) return setBanner('idle', '输入房间码，点“加入”');
+  if (!conn.open) return setBanner('warn', '⏳ 正在连接服务器…');
+  if (paused) return setBanner('warn', `⏸ 已暂停接任务<br><small>${can}</small>`);
+  if (running.size) {
+    const r = [...running.values()][0].task;
+    return setBanner('busy', `⚙ 正在处理 ${running.size} 个任务${queue.length ? '，排队 ' + queue.length : ''}<br><small>#${r.no} ${esc(r.title || '')}</small>`);
+  }
+  if (pending.ai > 0 && !aiReady) {
+    return setBanner('warn', `⚠ 房间里有 ${pending.ai} 项 <b>AI 任务</b>在等，本机还没加载 AI 引擎<br><small>在下面“本机能力”里选好 AI 引擎，点“加载 AI 引擎”</small>`);
+  }
+  if (pending.js > 0 && !jsOn) return setBanner('warn', `⚠ 房间里有 ${pending.js} 项程序检验在等，本机没有勾选“允许运行检验程序”`);
+  const jobs = pending.jobs.length ? '<br><small>房间里的任务：' + pending.jobs.map((j) => `#${j.no} ${esc(j.title)}`).join('、') + '</small>' : '';
+  setBanner('ready', `✅ 已就绪，等待主控分配任务<br><small>${can}</small>${jobs}`);
+}
+
+function renderCurrent() {
+  const list = [...running.values()].map((r) => r.task);
+  const now = performance.now();
+  $('#current').innerHTML = list.length ? list.map((t) => `
+    <div class="cur-item">
+      <span class="pill ${t.kind === 'ai' ? 'ai' : ''}">${t.kind === 'ai' ? 'AI' : '程序'}</span>
+      <b>#${t.no} ${esc(t.title || '')}</b>
+      <span class="muted small">第 ${t.i + 1}/${t.total || '?'} 份 · ${fmtMs(Math.round(now - (t._t0 || now)))}</span>
+    </div>`).join('') + (queue.length ? `<p class="muted small">排队：${queue.length} 个</p>` : '')
+    : '<p class="muted small">暂无</p>';
+}
+setInterval(() => { if (running.size) renderCurrent(); }, 1000);
+
 function updateUI() {
+  refreshBanner();
+  renderCurrent();
   $('#st-running').textContent = running.size;
   $('#st-queue').textContent = queue.length;
   $('#st-done').textContent = stats.done;
@@ -94,23 +141,27 @@ function join() {
   if (conn) conn.close();
   conn = new Conn(() => ({ room, role: 'node', nid }), {
     onMsg,
-    onStatus: setConn,
+    onStatus: (st, code) => { setConn(st, code); updateUI(); },
     onOpen: () => {
       log('已加入房间 ' + room, 'ok');
+      toast('已加入房间 ' + room + '，等待主控分配任务');
       sendHello();
       while (outbox.length) conn.send(outbox.shift());
     },
   });
+  joined = true;
   $('#btn-join').classList.add('hidden');
   $('#btn-leave').classList.remove('hidden');
   $('#room').disabled = true;
   applyWake();
+  updateUI();
 }
 
 function leave() {
   if (conn) { conn.close(); conn = null; }
   for (const r of running.values()) { r.ctl.aborted = true; r.ctl.abort && r.ctl.abort(); }
   queue.length = 0;
+  joined = false;
   $('#btn-join').classList.remove('hidden');
   $('#btn-leave').classList.add('hidden');
   $('#room').disabled = false;
@@ -125,6 +176,15 @@ function onMsg(m) {
   if (m.type === 'task') onTask(m.task);
   else if (m.type === 'cancel') onCancel(m.ids || []);
   else if (m.type === 'error') log('服务端：' + m.message, 'bad');
+  else if (m.type === 'room') {
+    const hadAiWaiting = pending.ai > 0;
+    pending = m.pending;
+    if (!hadAiWaiting && pending.ai > 0 && !(engine && engine.ready)) {
+      log(`房间里有 AI 任务，本机还没加载 AI 引擎`, 'warn');
+      if (!EMBED) toast('房间里有 AI 任务：请在“本机能力”里加载 AI 引擎', 5000);
+    }
+    updateUI();
+  }
 }
 
 // ───────── 任务执行 ─────────
@@ -161,6 +221,7 @@ function sendResult(task, res, ms) {
 }
 
 async function start(task) {
+  task._t0 = performance.now();
   const ctl = { aborted: false, abort: null };
   running.set(task.id, { task, ctl });
   updateUI();
@@ -178,10 +239,10 @@ async function start(task) {
     if (res.ok) {
       stats.done++;
       const flag = res.output && res.output.pass === false ? '（不通过）' : '';
-      log(`✓ #${task.i + 1} ${task.kind === 'ai' ? 'AI' : '程序'} ${fmtMs(ms)} ${flag} ${short(res.output, 60)}`, flag ? 'warn' : 'ok');
+      log(`✓ 任务#${task.no} 第${task.i + 1}份 ${fmtMs(ms)} ${flag} ${short(res.output, 60)}`, flag ? 'warn' : 'ok');
     } else {
       stats.fail++;
-      log(`✗ #${task.i + 1} ${res.error}`, 'bad');
+      log(`✗ 任务#${task.no} 第${task.i + 1}份 ${res.error}`, 'bad');
     }
   }
   next(task.kind);
@@ -230,7 +291,7 @@ async function runAi(task, ctl) {
   const timer = setTimeout(() => { timedOut = true; ac.abort(); }, task.timeout * 1000);
   const item = typeof task.input === 'string' ? task.input : JSON.stringify(task.input);
   const prompt = String(task.prompt || '{{item}}').split('{{item}}').join(item).split('{{index}}').join(String(task.i + 1));
-  log(`→ #${task.i + 1} AI 开始：${short(item || prompt, 40)}`);
+  log(`→ 任务#${task.no} 第${task.i + 1}份 AI 开始：${short(item || task.title, 40)}`);
   try {
     const text = await engine.chat(task.system, prompt, { temperature: task.temperature, maxTokens: task.maxTokens, signal: ac.signal });
     return { ok: true, output: text };
@@ -276,6 +337,7 @@ document.addEventListener('visibilitychange', () => {
 const engineUI = mountEngineConfig($('#engine'), { storeKey: 'qs.nodeEngine', title: 'AI 引擎' });
 
 function engineState() {
+  refreshBanner();
   const s = $('#engine-state');
   if (engine && engine.ready) { s.className = 'small ok'; s.textContent = 'AI：已就绪 · ' + engine.label(); }
   else { s.className = 'small muted'; s.textContent = 'AI：未启用'; }
@@ -296,6 +358,7 @@ async function loadEngine() {
       $('#load-text').textContent = text;
     });
     engine = e;
+    store.set('qs.nodeEngineOk', JSON.stringify(c));
     if (e.type === 'webllm') $('#ai-conc').value = 1;
     log('AI 引擎已就绪：' + e.label(), 'ok');
   } catch (err) {
@@ -331,6 +394,13 @@ engineState();
 updateUI();
 if (!navigator.gpu) log('提示：本浏览器不支持 WebGPU，不能用“浏览器内置模型”，可以用在线 API 或只做程序检验');
 (async () => {
-  if (engineUI.get().type === 'api') await loadEngine(); // 在线 API 不用下载，自动启用
+  // 先加入房间（程序检验马上能接），再自动加载 AI 引擎：
+  // 在线 API 直接启用；浏览器内置模型只要以前在本设备加载成功过（已缓存）也自动加载
   if (qp.get('room')) join();
+  const ec = engineUI.get();
+  if (ec.type === 'api') await loadEngine();
+  else if (ec.type === 'webllm' && store.get('qs.nodeEngineOk') === JSON.stringify(ec)) {
+    log('自动加载上次用过的浏览器模型…');
+    await loadEngine();
+  } else if (ec.type === 'none') log('提示：只会接程序检验任务。要接 AI 任务，请在“本机能力”里选择 AI 引擎并加载');
 })();

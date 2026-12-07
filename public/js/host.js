@@ -100,6 +100,9 @@ function enterRoom(code, key) {
     qrBox.innerHTML = '<p class="muted">二维码加载失败，请用链接</p>';
   }
 
+  if (store.get('qs.localNode') === code) setTimeout(startLocal, 300);
+  else stopLocal();
+
   if (S.conn) S.conn.close();
   S.conn = new Conn(() => ({ room: code, role: 'host', key }), {
     onMsg,
@@ -113,6 +116,23 @@ function enterRoom(code, key) {
   });
   render();
 }
+
+// 主控页内嵌一个节点，让本机也参与计算
+function startLocal(scroll) {
+  $('#local-card').classList.remove('hidden');
+  $('#local-frame').src = `/node.html?room=${S.code}&embed=1`;
+  $('#btn-local').classList.add('hidden');
+  store.set('qs.localNode', S.code);
+  if (scroll === true) $('#local-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function stopLocal() {
+  $('#local-frame').src = 'about:blank';
+  $('#local-card').classList.add('hidden');
+  $('#btn-local').classList.remove('hidden');
+  store.del('qs.localNode');
+}
+$('#btn-local').onclick = () => startLocal(true);
+$('#btn-local-stop').onclick = stopLocal;
 
 $('#btn-copy-link').onclick = () => copyText($('#join-link').value);
 $('#btn-copy-key').onclick = () => copyText(`房间码：${S.code}\n主控密钥：${S.key}`);
@@ -145,6 +165,8 @@ function scheduleRender() {
 }
 
 // ───────── 渲染 ─────────
+const jobName = (j) => `#${j.no || '?'} ${j.title}`;
+const fileName = (j, suffix = '') => `任务${j.no || ''}-${j.title}${suffix}`.replace(/[\\/:*?"<>|]/g, '_');
 function tasksOf(jobId) {
   const out = [];
   for (const t of S.tasks.values()) if (t.jobId === jobId) out.push(t);
@@ -189,6 +211,8 @@ function renderDevices() {
           ${d.caps.ai ? `<span class="pill ai">AI · ${esc(d.engine)}</span>` : ''}
           ${!d.caps.js && !d.caps.ai ? '<span class="pill warn">无可用能力</span>' : ''}
         </div>
+        ${d.cur && d.cur.length ? `<div class="dev-cur">⚙ ${d.cur.map((c) => `#${c.no} ${esc(short(c.title, 18))} 第${c.i + 1}份`).join('；')}${d.running > d.cur.length ? ' …' : ''}</div>`
+          : `<div class="muted small">${d.paused ? '已暂停' : '空闲，等待任务'}</div>`}
       </div>
       <div class="dev-stats">
         <div><span class="${d.running ? 'spin' : ''}">⚙</span> ${d.running}</div>
@@ -221,11 +245,12 @@ function renderJobs() {
     <div class="job ${finished ? 'finished' : ''}">
       <div class="job-head">
         <span class="pill ${j.kind === 'ai' ? 'ai' : ''}">${j.kind === 'ai' ? 'AI' : '程序'}</span>
-        <b>${esc(j.title)}</b>
+        <b><span class="jobno">#${j.no || '?'}</span> ${esc(j.title)}</b>
         ${j.paused ? '<span class="pill warn">已暂停</span>' : ''}
         ${finished ? '<span class="pill ok">完成</span>' : ''}
-        <span class="muted small">${new Date(j.created).toLocaleTimeString()}</span>
+        <span class="muted small">${new Date(j.created).toLocaleString()}</span>
       </div>
+      ${j.meta && j.meta.desc ? `<div class="job-desc" title="${esc(j.meta.desc)}">${esc(j.meta.desc)}</div>` : ''}
       <div class="bar"><div style="width:${pct}%"></div></div>
       <div class="job-stats small">
         <span>${st.done}/${st.total}（${pct}%）</span>
@@ -256,13 +281,13 @@ $('#jobs').addEventListener('click', (e) => {
   const job = S.jobs.get(b.dataset.id);
   if (!job) return;
   switch (b.dataset.act) {
-    case 'results': S.modal = { kind: 'results', jobId: job.id, filter: 'all' }; openModal('结果 · ' + job.title); renderResults(); break;
+    case 'results': S.modal = { kind: 'results', jobId: job.id, filter: 'all' }; openModal('结果 · ' + jobName(job)); renderResults(); break;
     case 'summary': summarize(job); break;
     case 'pause': S.conn.send({ type: 'pauseJob', jobId: job.id, paused: !job.paused }); break;
     case 'retry': S.conn.send({ type: 'retryFailed', jobId: job.id }); break;
-    case 'md': download(`${job.title}.md`, toMarkdown(job), 'text/markdown'); break;
-    case 'json': download(`${job.title}.json`, JSON.stringify({ job, tasks: tasksOf(job.id) }, null, 2), 'application/json'); break;
-    case 'del': if (confirm(`删除任务“${job.title}”及其全部结果？`)) S.conn.send({ type: 'deleteJob', jobId: job.id }); break;
+    case 'md': download(fileName(job, '.md'), toMarkdown(job), 'text/markdown'); break;
+    case 'json': download(fileName(job, '.json'), JSON.stringify({ job, tasks: tasksOf(job.id) }, null, 2), 'application/json'); break;
+    case 'del': if (confirm(`删除任务“${jobName(job)}”及其全部结果？`)) S.conn.send({ type: 'deleteJob', jobId: job.id }); break;
   }
 });
 
@@ -342,7 +367,7 @@ function goodOutputs(job) {
 
 function showSummary(job, html) {
   S.modal = { kind: 'summary', jobId: job.id };
-  openModal('汇总 · ' + job.title);
+  openModal('汇总 · ' + jobName(job));
   $('#m-body').innerHTML = html;
 }
 
@@ -400,7 +425,7 @@ async function summarize(job) {
     </div>
     <div id="sum-status" class="muted mt"></div><pre id="sum-out" class="summary hidden"></pre>
     <div class="btns"><button class="sm hidden" id="sum-copy">复制</button><button class="sm ghost hidden" id="sum-dl">下载 Markdown</button></div>`);
-  $('#sum-raw').onclick = () => download(`${job.title}-原始结果.md`, toMarkdown(job), 'text/markdown');
+  $('#sum-raw').onclick = () => download(fileName(job, '-原始结果.md'), toMarkdown(job), 'text/markdown');
   $('#sum-host').onclick = () => summaryByHost(job, material);
   $('#sum-dev').onclick = () => summaryByDevice(job, material);
 
@@ -428,7 +453,7 @@ function showSummaryText(job, text, by) {
   const out = $('#sum-out'); out.textContent = text; out.classList.remove('hidden');
   $('#sum-copy').classList.remove('hidden'); $('#sum-dl').classList.remove('hidden');
   $('#sum-copy').onclick = () => copyText(text);
-  $('#sum-dl').onclick = () => download(`${job.title}-汇总.md`, `# ${job.title} · 汇总\n\n${text}\n\n---\n\n${toMarkdown(job)}`, 'text/markdown');
+  $('#sum-dl').onclick = () => download(fileName(job, '-汇总.md'), `# ${jobName(job)} · 汇总\n\n${text}\n\n---\n\n${toMarkdown(job)}`, 'text/markdown');
 }
 
 async function summaryByHost(job, material) {
@@ -458,9 +483,9 @@ function summaryByDevice(job, material) {
   S.conn.send({
     type: 'addJob',
     job: {
-      title: '汇总 · ' + job.title, kind: 'ai', system: job.system, prompt: msg,
+      title: `汇总#${job.no} ${job.title}`, kind: 'ai', system: job.system, prompt: msg,
       temperature: 0.3, maxTokens: 2048, redundancy: 1, timeout: 900,
-      meta: { summaryOf: job.id, bigctx: true, topic: (job.meta && job.meta.topic) || '' },
+      meta: { summaryOf: job.id, bigctx: true, topic: (job.meta && job.meta.topic) || '', desc: '汇总任务 ' + jobName(job) + ' 的结果' },
     },
     inputs: [''],
   });
@@ -485,7 +510,7 @@ function checkSummaryWait() {
 
 function toMarkdown(job) {
   const tasks = tasksOf(job.id);
-  let md = `# ${job.title}\n\n- 类型：${job.kind === 'ai' ? 'AI 分析' : '程序检验'}\n- 创建：${new Date(job.created).toLocaleString()}\n- 份数：${tasks.length}\n`;
+  let md = `# ${jobName(job)}\n\n- 类型：${job.kind === 'ai' ? 'AI 分析' : '程序检验'}\n- 创建：${new Date(job.created).toLocaleString()}\n- 份数：${tasks.length}\n${job.meta && job.meta.desc ? '- 说明：' + job.meta.desc + '\n' : ''}`;
   if (job.meta && job.meta.topic) md += `\n## 问题\n\n${job.meta.topic}\n`;
   md += '\n## 结果\n';
   for (const t of tasks) {
@@ -543,6 +568,13 @@ function jsInputs() {
   const n = Math.min(5000, Math.max(1, Math.floor(+$('#js-count').value || 1)));
   return Array.from({ length: n }, (_, i) => ({ i }));
 }
+function jsDesc(n) {
+  const m = $('#js-mode').value;
+  const tpl = $('#js-tpl').selectedOptions[0].text;
+  if (m === 'range') return `${tpl} · 区间 ${(+$('#js-from').value).toLocaleString()} ~ ${(+$('#js-to').value).toLocaleString()} · 每份 ${(+$('#js-chunk').value).toLocaleString()} · 共 ${n} 份`;
+  if (m === 'lines') return `${tpl} · ${n} 个输入：${short($('#js-lines').value.split('\n').filter(Boolean).slice(0, 5).join(', '), 60)}`;
+  return `${tpl} · 重复 ${n} 份`;
+}
 function jsPreview() {
   const n = jsInputs().length;
   $('#js-preview').textContent = n > 5000 ? '超过 5000 份，请把“每份大小”调大' : `将拆成 ${n} 份`;
@@ -562,6 +594,7 @@ $('#form-js').onsubmit = (e) => {
   publish({
     title: $('#js-title').value.trim() || '程序检验', kind: 'js', code,
     summarize: $('#js-sum').value,
+    meta: { desc: jsDesc(inputs.length) },
     redundancy: +$('#js-red').value || 1,
     timeout: +$('#js-timeout').value || 60,
   }, inputs);
@@ -569,9 +602,18 @@ $('#form-js').onsubmit = (e) => {
 
 // AI 分析
 $('#ai-tpl').innerHTML = AI_TEMPLATES.map((t) => `<option value="${t.id}">${esc(t.name)}</option>`).join('');
+let aiTitleTouched = false;
+let aiTplTitle = '';
+function autoAiTitle() {
+  if (aiTitleTouched) return;
+  const topic = $('#ai-topic').value.trim().replace(/\s+/g, ' ');
+  $('#ai-title').value = aiTplTitle + (topic ? '：' + (topic.length > 20 ? topic.slice(0, 20) + '…' : topic) : '');
+}
+$('#ai-title').addEventListener('input', () => (aiTitleTouched = $('#ai-title').value.trim() !== ''));
+$('#ai-topic').addEventListener('input', autoAiTitle);
 function applyAiTpl(id) {
   const t = AI_TEMPLATES.find((x) => x.id === id);
-  $('#ai-title').value = t.title;
+  aiTplTitle = t.title; aiTitleTouched = false;
   $('#ai-topic').value = t.topic;
   $('#ai-split').value = t.split;
   $('#ai-count').value = t.count ?? 5;
@@ -580,6 +622,7 @@ function applyAiTpl(id) {
   $('#ai-prompt').value = t.prompt;
   $('#ai-sumprompt').value = t.summaryPrompt;
   $('#ai-maxtok').value = t.maxTokens ?? 1024;
+  autoAiTitle();
   aiSplitShow();
 }
 function aiSplitShow() {
@@ -615,7 +658,10 @@ $('#form-ai').onsubmit = (e) => {
     maxTokens: +$('#ai-maxtok').value || 1024,
     redundancy: +$('#ai-red').value || 1,
     timeout: +$('#ai-timeout').value || 600,
-    meta: { topic, summaryPrompt: $('#ai-sumprompt').value },
+    meta: {
+      topic, summaryPrompt: $('#ai-sumprompt').value,
+      desc: `${$('#ai-tpl').selectedOptions[0].text} · ${inputs.length} 项${topic ? ' · 问题：' + topic.replace(/\s+/g, ' ').slice(0, 80) : ''}`,
+    },
   }, inputs);
 };
 
@@ -625,6 +671,7 @@ function publish(job, inputs) {
   if (JSON.stringify(msg).length > 900000) return toast('任务内容太大（超过 900KB），请减少份数或输入内容', 5000);
   S.conn.send(msg);
   toast(`已发布：${job.title}（${inputs.length} 份）`);
+  if (job.kind === 'ai') { aiTitleTouched = false; }
 }
 
 // ───────── 主控 AI ─────────

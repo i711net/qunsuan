@@ -14,7 +14,9 @@
 </header>
 
 <main>
-  <section class="card">
+  <div id="banner" class="banner idle">输入房间码，点“加入”</div>
+
+  <section class="card" id="join-card">
     <h2>加入房间</h2>
     <div class="row">
       <label>房间码 <input id="room" maxlength="10" placeholder="例如 K7XQ2M" autocapitalize="characters"></label>
@@ -24,6 +26,11 @@
       <button id="btn-join" class="primary big grow">加入</button>
       <button id="btn-leave" class="ghost hidden">断开</button>
     </div>
+  </section>
+
+  <section class="card">
+    <h2>正在处理</h2>
+    <div id="current" class="current"><p class="muted small">暂无</p></div>
   </section>
 
   <section class="card stats-card">

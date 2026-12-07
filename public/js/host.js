@@ -1,7 +1,7 @@
 // 群算台 · 主控页
 import { $, $$, esc, short, fmtMs, store, toast, download, copyText, Conn, CLOSE_REASON, DEV_ICON } from './common.js';
 import { JS_TEMPLATES, AI_TEMPLATES } from './templates.js';
-import { Engine, mountEngineConfig } from './engine.js';
+import { Engine, mountEngineConfig, removeRepeats } from './engine.js';
 import { REPORT_SECTIONS, SUMMARY_SECTION, REPORT_SYSTEM_SUFFIX, sectionPrompt, summaryPrompt, mdToHtml, reportHtmlDoc } from './report.js';
 
 const S = {
@@ -575,7 +575,12 @@ function repLog(job, text, cls = '') {
 function openReport(job) {
   S.modal = { kind: 'report', jobId: job.id };
   openModal('分析报告 · ' + jobName(job));
-  const saved = store.get('qs.report.' + job.id);
+  let saved = store.get('qs.report.' + job.id);
+  if (saved && !saved.cleaned) {
+    // 旧报告：按章节清理 AI 复读内容后重新保存
+    saved = { ...saved, md: saved.md.split(/(?=\n## )/).map((part) => removeRepeats(part)).join('\n\n'), cleaned: true };
+    store.set('qs.report.' + job.id, saved);
+  }
   const running = REP[job.id] && REP[job.id].running;
   const aiDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
   const hostOk = hostEngineUI.get().type !== 'none';
@@ -713,7 +718,7 @@ async function generateReport(job, via) {
       ...REPORT_SECTIONS.map((x) => `## ${x.title}\n\n${sections[x.key]}\n`),
       `## ${SUMMARY_SECTION.title}\n\n${sections.final}\n`,
     ].join('\n');
-    const rep = { md, at: Date.now(), by };
+    const rep = { md, at: Date.now(), by, cleaned: true };
     store.set('qs.report.' + job.id, rep);
     REP[job.id] = { running: false };
     repLog(job, '');

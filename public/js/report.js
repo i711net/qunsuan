@@ -48,7 +48,7 @@ export const SUMMARY_SECTION = {
 要求：结论明确，安排具体可执行，不说空话套话。`,
 };
 
-export const REPORT_SYSTEM_SUFFIX = '\n\n你正在撰写一份正式分析报告中的一个章节。只依据提供的材料和公认的专业知识，不编造数据、文献和来源；材料不足时明确说明。使用 Markdown 输出，不要重复写章节大标题，小标题用 ###。';
+export const REPORT_SYSTEM_SUFFIX = '\n\n你正在撰写一份正式分析报告中的一个章节。只依据提供的材料和公认的专业知识，不编造数据、文献和来源；材料不足时明确说明。使用 Markdown 输出，不要重复写章节大标题，小标题用 ###。每条内容只写一次，不要重复相同或相似的句子；列表一般不超过 8 条，写完就停。';
 
 export function sectionPrompt({ title, topic, material, deviceCount, itemCount }, task) {
   return `【原任务】${title}

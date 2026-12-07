@@ -26,7 +26,29 @@ function isProxyBlocked(e) {
 }
 
 function cleanText(s) {
-  return String(s || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  return removeRepeats(String(s || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim());
+}
+
+// 清理 AI“复读”：同一行（忽略编号和标点）重复出现只保留第一次；一行里同一段话连续重复也只留一次
+export function removeRepeats(text) {
+  const lines = String(text || '').split('\n');
+  const seen = new Set();
+  const out = [];
+  let removed = 0;
+  for (let line of lines) {
+    line = line.replace(/(.{2,}?)\1{3,}/g, '$1');
+    const key = line.trim()
+      .replace(/^(\d+[.、)]|[-*+]|#+)\s*/, '')
+      .replace(/[\s，。；;：:、,.!！?？*|]/g, '');
+    if (key.length >= 6 && !/^-+$/.test(key)) {
+      if (seen.has(key)) { removed++; continue; }
+      seen.add(key);
+    }
+    out.push(line);
+  }
+  let res = out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (removed >= 3) res += `\n\n（已自动删除 ${removed} 行 AI 重复输出的内容）`;
+  return res;
 }
 
 export class Engine {
@@ -139,7 +161,7 @@ export class Engine {
       try {
         let r;
         try {
-          r = await this.llm.chat.completions.create({ messages, temperature, max_tokens: maxTokens });
+          r = await this.llm.chat.completions.create({ messages, temperature, max_tokens: maxTokens, frequency_penalty: 0.5, presence_penalty: 0.3 });
         } catch (e) {
           if (/context|window|exceed|prompt.*long/i.test(String(e && e.message))) throw new Error('输入内容太长，超出浏览器小模型的上下文长度：' + e.message);
           throw e;
@@ -175,7 +197,7 @@ export class Engine {
     try {
       r = await fetch(fetchUrl, {
         method: 'POST', headers, signal,
-        body: JSON.stringify({ model: c.apiModel, messages, temperature, max_tokens: maxTokens, stream: false }),
+        body: JSON.stringify({ model: c.apiModel, messages, temperature, max_tokens: maxTokens, stream: false, frequency_penalty: 0.4, presence_penalty: 0.2 }),
       });
     } catch (e) {
       if (signal && signal.aborted) throw new Error('已取消');

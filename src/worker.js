@@ -60,11 +60,33 @@ export default {
     }
 
     if (p === '/api/proxy' && (request.method === 'POST' || request.method === 'GET')) return proxy(request);
+    if (p === '/api/fetch' && request.method === 'GET') return fetchData(request, url);
     if (p === '/api/health') return json({ ok: true, time: Date.now() });
 
     return env.ASSETS.fetch(request);
   },
 };
+
+// 资料检索中转：只允许公开的学术数据库（解决浏览器跨域），GET，限 2MB
+const FETCH_ALLOW = ['www.ebi.ac.uk', 'eutils.ncbi.nlm.nih.gov', 'api.crossref.org'];
+async function fetchData(request, url) {
+  let target;
+  try { target = new URL(url.searchParams.get('url') || ''); } catch { return json({ error: '地址无效' }, 400); }
+  const local = ['127.0.0.1', 'localhost'].includes(url.hostname) && target.hostname === '127.0.0.1'; // 本地测试用
+  if (!local && (target.protocol !== 'https:' || !FETCH_ALLOW.includes(target.hostname))) {
+    return json({ error: '只允许检索这些资料库：' + FETCH_ALLOW.join('、') }, 400);
+  }
+  try {
+    const r = await fetch(target.toString(), { headers: { accept: 'application/json', 'user-agent': 'qunsuan/1.0' } });
+    const body = await r.text();
+    return new Response(body.slice(0, 2_000_000), {
+      status: r.status,
+      headers: { 'content-type': r.headers.get('content-type') || 'application/json', 'cache-control': 'public, max-age=3600' },
+    });
+  } catch (e) {
+    return json({ error: '检索请求失败：' + (e && e.message) }, 502);
+  }
+}
 
 // 只转发 https 的 OpenAI 兼容 /chat/completions 请求，Key 由浏览器带来，不在服务器保存
 async function proxy(request) {
@@ -302,6 +324,8 @@ export class Room extends DurableObject {
           qc: kind === 'ai' && j.qc ? { props: clampInt(j.qc.props, 0, 6, 0), angle: !!j.qc.angle } : null,
           // 能力要求：strong = 只派给在线 API / 较大模型的设备
           tier: j.tier === 'strong' ? 'strong' : 'any',
+          // 指定设备：只派给这些设备（不受能力要求限制）
+          targets: Array.isArray(j.targets) ? j.targets.map(String).slice(0, 30) : [],
           paused: false,
           created: Date.now(),
           total: inputs.length,
@@ -444,8 +468,8 @@ export class Room extends DurableObject {
   }
 
   // ───────── 派发任务 ─────────
-  // 每份最多尝试次数：有质检的任务允许额外 2 次重做
-  maxAttempts(job) { return job.redundancy + (job.qc ? 2 : 0); }
+  // 每份最多尝试次数：出错的自动换设备重试 1 次；有质检的任务允许额外 2 次重做
+  maxAttempts(job) { return job.redundancy + (job.qc ? 2 : 1); }
 
   isFinished(t, job) {
     const good = t.results.filter(isGood).length;
@@ -470,6 +494,7 @@ export class Room extends DurableObject {
   // 这台设备能不能做这个任务
   canTake(att, job, hasBig) {
     if (!att.caps[job.kind]) return false;
+    if (job.targets && job.targets.length) return job.targets.includes(att.id);
     if (job.kind === 'ai' && job.tier === 'strong' && !att.caps.strong) return false;
     if (hasBig && job.meta && job.meta.bigctx && !att.caps.big) return false;
     return true;
@@ -594,7 +619,7 @@ export class Room extends DurableObject {
       const j = this.jobs.get(t.jobId);
       if (!j || j.paused) continue;
       p[j.kind]++;
-      if (j.kind === 'ai' && j.tier === 'strong') p.aiStrong++;
+      if (j.kind === 'ai' && j.tier === 'strong' && !(j.targets && j.targets.length)) p.aiStrong++;
       if (!seen.has(j.id) && p.jobs.length < 5) { seen.add(j.id); p.jobs.push({ no: j.no || 0, title: j.title, kind: j.kind }); }
     }
     return p;

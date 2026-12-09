@@ -92,6 +92,45 @@ function check(input) {
 }`,
   },
   {
+    id: 'europepmc',
+    name: '📚 文献检索（Europe PMC 医学文献库，所有设备都能做）',
+    title: '文献检索',
+    mode: 'lines',
+    lines: 'smoking lung cancer absolute risk\nlifelong smokers lung cancer cumulative incidence\nnever smokers lung cancer risk factors\nsmoking lung cancer genetic susceptibility',
+    timeout: 60,
+    code: `// 输入：一行英文检索词。到 Europe PMC（收录 PubMed）检索最相关的几篇论文，带回标题、期刊、年份、摘要
+async function check(input) {
+  const q = String(input).trim();
+  const api = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=5&query=' + encodeURIComponent(q);
+  const r = await fetch(ORIGIN + '/api/fetch?url=' + encodeURIComponent(api));
+  if (!r.ok) throw new Error('检索失败（' + r.status + '）');
+  const d = await r.json();
+  const list = ((d.resultList && d.resultList.result) || []).map(function (x) {
+    return {
+      title: x.title,
+      year: x.pubYear,
+      journal: x.journalTitle || (x.journalInfo && x.journalInfo.journal && x.journalInfo.journal.title) || '',
+      pmid: x.pmid || '',
+      doi: x.doi || '',
+      cited: x.citedByCount || 0,
+      abstract: String(x.abstractText || '').replace(/<[^>]+>/g, '').slice(0, 1500),
+    };
+  });
+  return { pass: list.length > 0, query: q, total: d.hitCount || 0, papers: list };
+}`,
+    summarize: `function summarize(outputs) {
+  const seen = {};
+  const lines = [];
+  for (const o of outputs) for (const p of (o.papers || [])) {
+    const k = p.pmid || p.doi || p.title;
+    if (seen[k]) continue;
+    seen[k] = 1;
+    lines.push('- ' + p.title + '（' + p.journal + '，' + p.year + (p.pmid ? '，PMID ' + p.pmid : '') + '）');
+  }
+  return '共检索 ' + outputs.length + ' 组关键词，找到 ' + lines.length + ' 篇不重复的论文：\n' + lines.join('\n');
+}`,
+  },
+  {
     id: 'custom',
     name: '自定义（每行一个输入）',
     title: '自定义检验',
@@ -176,6 +215,19 @@ export const AI_TEMPLATES = [
     prompt: '{{topic}}\n\n【待审核题目】\n{{item}}\n\n请判断：\n1) 标准答案是否正确（如有误给出正确答案）；\n2) 题干是否有歧义；\n3) 是否存在多个可选答案；\n最后一行写：审核结果：通过 / 需修改 / 错误',
     summaryPrompt: '下面是各题的审核意见。请列出：需要修改或答案错误的题（附简要理由和修改建议），以及通过的题目数量。',
     maxTokens: 700,
+  },
+  {
+    id: 'organize',
+    name: '📝 资料整理（小模型也能做：逐篇提取要点）',
+    title: '资料整理',
+    split: 'blank',
+    tier: 'any', qcLight: true,
+    topic: '',
+    items: '（点下方“导入资料”，把文献检索结果逐篇导入到这里；也可以直接粘贴资料，每段之间空一行）',
+    system: '你是资料整理助手。只根据给出的资料内容整理，不添加资料里没有的信息。用简体中文。',
+    prompt: '【研究的问题】\n{{topic}}\n\n【资料】\n{{item}}\n\n请把这份资料整理成：\n1. 一句话概括（中文）\n2. 要点（最多 5 条）\n3. 关键数字（没有就写“无”）\n4. 与研究问题的关系：支持 / 反对 / 中性 / 无关（选一个），并用一句话说明',
+    summaryPrompt: '下面是逐篇整理好的资料。请合并成一份资料综述：按“支持 / 反对 / 中性”分组，列出关键数字和来源。',
+    maxTokens: 600,
   },
   {
     id: 'custom-ai',

@@ -65,7 +65,8 @@ function setBanner(cls, html) {
 function refreshBanner() {
   const aiReady = !!(engine && engine.ready);
   const jsOn = $('#allow-js').checked;
-  const can = `可接：程序检验 ${jsOn ? '✅' : '❌'} · AI 分析 ${aiReady ? '✅' : '❌'}`;
+  const can = `可接：程序检验 ${jsOn ? '✅' : '❌'} · 文献检索 ${jsOn ? '✅' : '❌'} · `
+    + (aiReady ? (engine.isStrong ? 'AI 分析（强模型）✅' : '简单 AI 任务（资料整理等）✅ · 深度分析 ❌') : 'AI 任务 ❌（未加载 AI 引擎）');
   if (!joined || !conn) return setBanner('idle', '输入房间码，点“加入”');
   if (!conn.open) return setBanner('warn', '⏳ 正在连接服务器…');
   if (paused) return setBanner('warn', `⏸ 已暂停接任务<br><small>${can}</small>`);
@@ -74,7 +75,7 @@ function refreshBanner() {
     return setBanner('busy', `⚙ 正在处理 ${running.size} 个任务${queue.length ? '，排队 ' + queue.length : ''}<br><small>#${r.no} ${esc(r.title || '')}</small>`);
   }
   if (pending.ai > 0 && aiReady && !engine.isStrong && pending.aiStrong >= pending.ai) {
-    return setBanner('warn', `ℹ 房间里的 ${pending.ai} 项 AI 任务要求<b>强模型</b>，本机是小模型，不会接这些任务<br><small>需要的话请在“本机能力”里改用在线 API（如 DeepSeek / ChatAnywhere），程序检验任务照常可接</small>`);
+    return setBanner('ready', `✅ 已就绪。房间里的 ${pending.ai} 项 AI 分析要求强模型，本机是小模型不接；程序检验、文献检索、资料整理照常可接，主控也可以直接指派任务给本机<br><small>${can}</small><br><small>想接深度分析：在“本机能力”里改用在线 API（DeepSeek / ChatAnywhere），手机也会变成强模型</small>`);
   }
   if (pending.ai > 0 && !aiReady) {
     return setBanner('warn', `⚠ 房间里有 ${pending.ai} 项 <b>AI 任务</b>在等，本机还没加载 AI 引擎<br><small>在下面“本机能力”里选好 AI 引擎，点“加载 AI 引擎”</small>`);
@@ -266,6 +267,7 @@ function next(kind) {
 // 检验程序在独立 Web Worker 中运行，可超时强制结束
 const WORKER_SRC = `
 self.onmessage = async (e) => {
+  self.ORIGIN = e.data.origin; // 检验程序里可以用 ORIGIN + '/api/fetch?url=...' 检索公开资料库
   try {
     const fn = new Function('input', e.data.code + '\\n;if (typeof check !== "function") throw new Error("程序里没有定义 check(input) 函数");\\nreturn check(input);');
     const out = await fn(e.data.input);
@@ -285,7 +287,7 @@ function runJs(task, ctl) {
     ctl.abort = () => done({ ok: false, error: '已取消' });
     w.onmessage = (e) => done(e.data);
     w.onerror = (e) => { e.preventDefault(); done({ ok: false, error: e.message || '程序运行出错' }); };
-    w.postMessage({ code: task.code, input: task.input });
+    w.postMessage({ code: task.code, input: task.input, origin: location.origin });
   });
 }
 

@@ -65,6 +65,7 @@
       <!-- 设备 -->
       <section class="card">
         <h2>在线设备 <span id="dev-count" class="pill">0</span></h2>
+        <p class="hint" style="margin:-6px 0 8px">勾选“指派”后，下一个发布的任务只派给勾选的设备（不受能力要求限制）。</p>
         <div id="devices" class="devices"><p class="muted">还没有设备加入</p></div>
       </section>
     </div>
@@ -116,6 +117,7 @@
           <summary>汇总函数（可选，在主控页运行）</summary>
           <textarea id="js-sum" class="code-area" rows="8" spellcheck="false" placeholder="function summarize(outputs, tasks) { return '...'; }"></textarea>
         </details>
+        <div class="target-note hidden" data-target-note></div>
         <div class="row end">
           <span id="js-preview" class="muted"></span>
           <button class="primary" type="submit">发布任务</button>
@@ -147,6 +149,14 @@
           <label data-split="repeat">次数 <input id="ai-count" type="number" min="1" max="500"></label>
         </div>
         <label data-split="items">拆分项（每项变成一个任务，填入 <code>{{item}}</code>）<textarea id="ai-items" rows="6"></textarea></label>
+        <div class="import-box">
+          <div class="row" style="align-items:flex-end">
+            <label class="grow">导入资料（来自已完成的任务，例如文献检索）<select id="ai-import"></select></label>
+            <button type="button" id="btn-import-items" class="sm">作为拆分项（每篇一项）</button>
+            <button type="button" id="btn-import-ref" class="sm">作为参考资料</button>
+          </div>
+          <label>参考资料（可选；会附加到每台设备的提示词里，让分析有依据）<textarea id="ai-ref" rows="3" placeholder="可以粘贴资料，或从上面导入"></textarea></label>
+        </div>
         <details>
           <summary>提示词与参数</summary>
           <label>系统提示 <textarea id="ai-system" rows="2"></textarea></label>
@@ -167,6 +177,7 @@
           <label>每项交给几台设备 <input id="ai-red" type="number" min="1" max="5" value="1"></label>
           <label>单项超时（秒）<input id="ai-timeout" type="number" min="10" max="3600" value="600"></label>
         </div>
+        <div class="target-note hidden" data-target-note></div>
         <div class="row end">
           <span id="ai-preview" class="muted"></span>
           <button class="primary" type="submit">发布任务</button>

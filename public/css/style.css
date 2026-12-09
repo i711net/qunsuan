@@ -200,3 +200,11 @@ body.embed .log { max-height: 160px; }
 .vline { display: flex; flex-direction: column; gap: 2px; font-size: 13px; margin-top: 6px; color: #334155; }
 details.res.lowq summary { color: #94a3b8; }
 details.res.lowq pre { opacity: .7; }
+.import-box { border: 1px dashed var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; background: #fafafa; }
+.import-box button { margin-bottom: 0; }
+.target-note { background: #fef3c7; color: #78350f; border-radius: 8px; padding: 8px 12px; font-size: 13.5px; margin: 6px 0; }
+.dev-pick { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--text); margin: 0; cursor: pointer; white-space: nowrap; }
+.dev-pick input { width: auto; margin: 0; }
+.device.picked { border-color: #f59e0b; background: #fffbeb; }
+.dev-can { font-size: 12px; color: var(--muted); margin-top: 2px; }
+.kw-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }

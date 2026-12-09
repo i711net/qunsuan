@@ -5,6 +5,7 @@ import { Engine, mountEngineConfig, removeRepeats } from './engine.js';
 import { REPORT_SECTIONS, SUMMARY_SECTION, REPORT_SYSTEM_SUFFIX, sectionPrompt, summaryPrompt, mdToHtml, reportHtmlDoc } from './report.js';
 
 const S = {
+  targets: new Set(), // 主控指派的设备 id
   code: null, key: null, conn: null,
   jobs: new Map(), tasks: new Map(), devices: [],
   modal: null, // {kind:'results'|'summary', jobId, filter}
@@ -230,6 +231,7 @@ function jobStats(job) {
 }
 
 function render() {
+  refreshImportList();
   renderDevices();
   renderJobs();
   if (S.modal && S.modal.kind === 'results') renderResults();
@@ -240,8 +242,10 @@ function render() {
 function renderDevices() {
   $('#dev-count').textContent = S.devices.length;
   if (!S.devices.length) { $('#devices').innerHTML = '<p class="muted">还没有设备加入。用手机扫左边的二维码试试。</p>'; return; }
+  for (const id of [...S.targets]) if (!S.devices.some((d) => d.id === id)) S.targets.delete(id);
+  renderTargetNote();
   $('#devices').innerHTML = S.devices.map((d) => `
-    <div class="device ${d.paused ? 'paused' : ''}">
+    <div class="device ${d.paused ? 'paused' : ''} ${S.targets.has(d.id) ? 'picked' : ''}">
       <div class="dev-icon">${DEV_ICON[d.dev] || '💻'}</div>
       <div class="dev-main">
         <div><b>${esc(d.name)}</b> ${d.paused ? '<span class="pill warn">已暂停</span>' : ''}</div>
@@ -250,6 +254,7 @@ function renderDevices() {
           ${d.caps.ai ? `<span class="pill ai">AI · ${esc(d.engine)}</span>${d.caps.strong ? '<span class="pill ok">强模型</span>' : '<span class="pill">小模型</span>'}` : ''}
           ${!d.caps.js && !d.caps.ai ? '<span class="pill warn">无可用能力</span>' : ''}
         </div>
+        <div class="dev-can">可接：${deviceCan(d)}</div>
         ${d.cur && d.cur.length ? `<div class="dev-cur">⚙ ${d.cur.map((c) => `#${c.no} ${esc(short(c.title, 18))} 第${c.i + 1}份`).join('；')}${d.running > d.cur.length ? ' …' : ''}</div>`
           : `<div class="muted small">${d.paused ? '已暂停' : '空闲，等待任务'}</div>`}
       </div>
@@ -258,9 +263,32 @@ function renderDevices() {
         <div class="ok">✓ ${d.done}</div>
         ${d.fail ? `<div class="bad">✗ ${d.fail}</div>` : ''}
       </div>
+      <label class="dev-pick"><input type="checkbox" data-pick="${esc(d.id)}" ${S.targets.has(d.id) ? 'checked' : ''}> 指派</label>
       <button class="ghost sm" data-kick="${esc(d.id)}" title="移出">✕</button>
     </div>`).join('');
 }
+
+function deviceCan(d) {
+  const can = [];
+  if (d.caps.js) can.push('程序检验', '文献检索');
+  if (d.caps.ai) can.push(d.caps.strong ? 'AI 分析 / 拆题 / 汇总 / 报告（强模型）' : '资料整理等简单 AI 任务');
+  else can.push('（加载 AI 引擎后可做 AI 任务）');
+  return can.join('、');
+}
+function renderTargetNote() {
+  const names = S.devices.filter((d) => S.targets.has(d.id)).map((d) => d.name);
+  $$('[data-target-note]').forEach((el) => {
+    el.classList.toggle('hidden', !names.length);
+    el.innerHTML = names.length ? `📌 下一个发布的任务只派给：<b>${names.map(esc).join('、')}</b>（不受能力要求限制）<button type="button" class="sm ghost" data-clear-targets style="margin:0 0 0 8px">取消指派</button>` : '';
+  });
+}
+document.addEventListener('click', (e) => { if (e.target.closest('[data-clear-targets]')) { S.targets.clear(); render(); } });
+$('#devices').addEventListener('change', (e) => {
+  const c = e.target.closest('[data-pick]');
+  if (!c) return;
+  if (c.checked) S.targets.add(c.dataset.pick); else S.targets.delete(c.dataset.pick);
+  render();
+});
 
 $('#devices').addEventListener('click', (e) => {
   const k = e.target.closest('[data-kick]');
@@ -277,9 +305,12 @@ function renderJobs() {
     const st = jobStats(j);
     const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
     const finished = st.total && st.done === st.total;
-    const capable = j.kind === 'ai' ? (j.tier === 'strong' ? capStrong : capAi) : capJs;
+    const capable = j.targets && j.targets.length
+      ? S.devices.filter((d) => j.targets.includes(d.id) && d.caps[j.kind] && !d.paused).length
+      : j.kind === 'ai' ? (j.tier === 'strong' ? capStrong : capAi) : capJs;
     let warn = '';
-    if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai'
+    if (!finished && !j.paused && capable === 0 && j.targets && j.targets.length) warn = '指派的设备不在线或没有相应能力，任务在等待';
+    else if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai'
       ? (j.tier === 'strong' && capAi ? '这个任务要求强模型，但在线设备都只有小模型。请让一台设备用在线 API，或把任务能力要求改成“任意设备”后重新发布' : '没有可运行 AI 的设备（节点需要先加载 AI 引擎）')
       : '没有在线设备';
     else if (!finished && j.redundancy > capable) warn = `每份要 ${j.redundancy} 台设备，但只有 ${capable} 台能做，部分任务会一直等待`;
@@ -300,7 +331,7 @@ function renderJobs() {
         <span class="ok">成功 ${st.ok}</span>
         ${st.counter ? `<span class="bad">不通过 ${st.counter}</span>` : ''}
         ${st.lowq ? `<span class="warn">质检打回 ${st.lowq} 次</span>` : ''}
-        ${j.tier === 'strong' ? '<span class="muted">仅强模型</span>' : ''}
+        ${j.targets && j.targets.length ? '<span class="warn">📌 指定设备</span>' : j.tier === 'strong' ? '<span class="muted">仅强模型</span>' : ''}
         ${st.fail ? `<span class="bad">出错 ${st.fail}</span>` : ''}
         ${st.msN ? `<span class="muted">平均 ${fmtMs(Math.round(st.ms / st.msN))}/份</span>` : ''}
         ${j.redundancy > 1 ? `<span class="muted">×${j.redundancy} 交叉验证</span>` : ''}
@@ -470,6 +501,26 @@ function jsSummaryText(job, tasks, outputs) {
     return text;
 }
 
+// 文献检索结果：去重后的论文列表
+function collectPapers(job) {
+  const seen = new Set();
+  const out = [];
+  for (const t of tasksOf(job.id)) {
+    const g = t.results.find(isGood);
+    if (!g || !g.out || !Array.isArray(g.out.papers)) continue;
+    for (const p of g.out.papers) {
+      const k = p.pmid || p.doi || p.title;
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push({ ...p, _q: g.out.query, _by: g.name });
+    }
+  }
+  return out;
+}
+function paperText(p) {
+  return `标题：${p.title}\n来源：${p.journal || '未知期刊'}，${p.year || ''}${p.pmid ? '，PMID ' + p.pmid : ''}${p.doi ? '，DOI ' + p.doi : ''}（检索词：${p._q}）\n摘要：${p.abstract || '（无摘要）'}`;
+}
+
 // 把所有成功结果整理成给 AI 看的材料
 function buildMaterial(job) {
   const { tasks, outputs } = goodOutputs(job);
@@ -477,6 +528,13 @@ function buildMaterial(job) {
   let items = 0;
   let material;
   if (job.kind === 'js') {
+    if (outputs.some((o) => o && Array.isArray(o.papers))) {
+      const ps = collectPapers(job);
+      ps.forEach((p) => devs.add(p._by));
+      items = ps.length;
+      material = '【文献检索结果】共 ' + ps.length + ' 篇\n\n' + ps.map(paperText).join('\n\n-----\n\n');
+      return { material: items ? material : '', items, devices: devs.size };
+    }
     material = '【程序汇总】\n' + jsSummaryText(job, tasks, outputs) + '\n\n【各份结果】\n' + tasks.map((t) => {
       const g = t.results.find(isGood);
       if (!g) return '';
@@ -933,7 +991,9 @@ ${topic}
 3. 围绕提问者真正关心的那个关键概念，设计 4~8 个分析角度。每个角度一句话写清楚要回答的具体问题。不要套用“支持证据、反对证据、研究方法”这种通用模板，角度之间不要重复。
 
 只输出 JSON，不要输出任何其他文字：
-{"core":"关键概念","intent":"提问者真正想知道什么","propositions":["命题1","命题2"],"angles":[{"title":"角度名称","focus":"这个角度要回答的具体问题"}]}`;
+{"core":"关键概念","intent":"提问者真正想知道什么","propositions":["命题1","命题2"],"angles":[{"title":"角度名称","focus":"这个角度要回答的具体问题"}],"keywords":["english search terms 1","english search terms 2"]}
+
+另外：keywords 写 3~6 组英文医学文献检索词（每组 2~5 个英文单词），用来到 PubMed 检索支持和反对的证据。`;
 }
 
 function parseSplit(text) {
@@ -944,7 +1004,8 @@ function parseSplit(text) {
   const props = (Array.isArray(d.propositions) ? d.propositions : []).map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
   const angles = (Array.isArray(d.angles) ? d.angles : []).map((a) => typeof a === 'string' ? a : `${a.title || ''}：${a.focus || ''}`).map((x) => x.replace(/^：|：$/g, '').trim()).filter(Boolean).slice(0, 12);
   if (!props.length || angles.length < 2) throw new Error('拆题结果不完整（命题或角度太少）');
-  return { core: String(d.core || ''), intent: String(d.intent || ''), props, angles };
+  const keywords = (Array.isArray(d.keywords) ? d.keywords : []).map((x) => String(x).trim()).filter((x) => /[a-z]/i.test(x)).slice(0, 8);
+  return { core: String(d.core || ''), intent: String(d.intent || ''), props, angles, keywords };
 }
 
 async function doSplit() {
@@ -990,8 +1051,12 @@ async function doSplit() {
       <div><b>提问者真正想知道：</b>${esc(d.intent)}</div>
       <div><b>要判断的命题：</b>${d.props.map((p, k) => `<span class="pill">${String.fromCharCode(65 + k)}</span> ${esc(p)}`).join('　')}</div>
       <div><b>分析角度：</b>${d.angles.length} 个，已填入下面的“拆分项”</div>
+      ${d.keywords.length ? `<div class="kw-row"><b>文献检索词：</b>${d.keywords.map((k) => `<span class="pill">${esc(k)}</span>`).join(' ')}
+        <button type="button" class="sm" id="btn-collect">📚 先派设备检索文献（手机也能做）</button></div>` : ''}
       <div class="small muted">由 ${esc(by)} 拆题。请检查命题和角度是否符合你的意思，可以直接修改，然后点“发布任务”。</div>`;
     $('#split-result').classList.remove('hidden');
+    const bc = $('#btn-collect');
+    if (bc) bc.onclick = () => collectLiterature(d.keywords, topic);
     st('');
   } catch (e) {
     st('拆题失败：' + e.message, 'bad');
@@ -1000,6 +1065,54 @@ async function doSplit() {
   }
 }
 $('#btn-split').onclick = doSplit;
+
+// 导入资料：把已完成任务的结果作为拆分项或参考资料
+function refreshImportList() {
+  const sel = $('#ai-import');
+  if (!sel) return;
+  const cur = sel.value;
+  const jobs = [...S.jobs.values()].filter((j) => !(j.meta && (j.meta.splitId || j.meta.reportOf || j.meta.summaryOf)))
+    .filter((j) => tasksOf(j.id).some((t) => t.results.some(isGood))).sort((a, b) => b.created - a.created);
+  const html = '<option value="">（选择一个已完成的任务）</option>' + jobs.map((j) => `<option value="${j.id}">${esc(jobName(j))}</option>`).join('');
+  if (sel.dataset.html !== html) { sel.innerHTML = html; sel.dataset.html = html; sel.value = cur; }
+}
+function importItems(job) {
+  if (job.kind === 'js') {
+    const ps = collectPapers(job);
+    if (ps.length) return ps.map(paperText);
+    return tasksOf(job.id).map((t) => { const g = t.results.find(isGood); return g ? `输入：${short(t.input, 200)}\n结果：${short(g.out, 800)}` : ''; }).filter(Boolean);
+  }
+  return tasksOf(job.id).map((t) => { const g = t.results.find(isGood); return g ? `【${itemText(job, t)}】\n${g.out}` : ''; }).filter(Boolean);
+}
+$('#btn-import-items').onclick = () => {
+  const job = S.jobs.get($('#ai-import').value);
+  if (!job) return toast('请先选择一个任务');
+  const items = importItems(job).map((x) => x.replace(/\n\s*\n/g, '\n'));
+  $('#ai-split').value = 'blank';
+  $('#ai-items').value = items.join('\n\n');
+  aiSplitShow();
+  toast(`已导入 ${items.length} 项（每项之间空一行）`);
+};
+$('#btn-import-ref').onclick = () => {
+  const job = S.jobs.get($('#ai-import').value);
+  if (!job) return toast('请先选择一个任务');
+  const { material } = buildMaterial(job);
+  const text = material.length > 15000 ? material.slice(0, 15000) + '\n…（资料过长，已截断）' : material;
+  $('#ai-ref').value = ($('#ai-ref').value.trim() ? $('#ai-ref').value.trim() + '\n\n' : '') + `（来自任务 ${jobName(job)}）\n` + text;
+  toast('已作为参考资料附加');
+};
+
+// 用文献检索模板派一个“资料收集”任务（所有能跑程序的设备都能接，包括手机）
+function collectLiterature(keywords, topic) {
+  const tpl = JS_TEMPLATES.find((x) => x.id === 'europepmc');
+  if (!S.devices.some((d) => d.caps.js && !d.paused)) return toast('没有在线设备能做检索');
+  publish({
+    title: '文献检索：' + short(topic, 20), kind: 'js', code: tpl.code, summarize: tpl.summarize,
+    redundancy: 1, timeout: 60,
+    meta: { desc: `为“${short(topic, 40)}”检索文献 · ${keywords.length} 组检索词：${keywords.join('；')}`, topic },
+  }, keywords);
+  toast('已派设备检索文献。完成后在“导入资料”里选它，作为参考资料附加，再发布分析任务', 6000);
+}
 
 // 自动附加在提示词后面的“逐条判断”要求
 function verdictBlock(props) {
@@ -1027,8 +1140,12 @@ $('#form-ai').onsubmit = (e) => {
   const tpl = $('#ai-prompt').value;
   if (!tpl.includes('{{item}}') && split !== 'repeat') toast('提示：提示词模板里没有 {{item}}，各项内容不会传给 AI', 4000);
   let prompt = tpl.split('{{topic}}').join(topic);
+  const ref = $('#ai-ref').value.trim();
+  if (ref) prompt += '\n\n【参考资料（请优先依据这些资料，引用时注明标题或 PMID）】\n' + (ref.length > 15000 ? ref.slice(0, 15000) + '\n…' : ref);
   if (props.length) prompt += verdictBlock(props);
-  const qc = props.length || split !== 'repeat' ? { props: props.length, angle: split !== 'repeat' } : null;
+  const tplObj = AI_TEMPLATES.find((x) => x.id === tplId) || {};
+  const qc = tplObj.qcLight ? { props: props.length, angle: false }
+    : props.length || split !== 'repeat' ? { props: props.length, angle: split !== 'repeat' } : null;
   publish({
     title: $('#ai-title').value.trim() || 'AI 分析', kind: 'ai',
     system: $('#ai-system').value,
@@ -1045,10 +1162,18 @@ $('#form-ai').onsubmit = (e) => {
 };
 
 function publish(job, inputs) {
+  if (S.targets.size) {
+    job.targets = [...S.targets];
+    const ds = S.devices.filter((d) => S.targets.has(d.id));
+    if (job.kind === 'ai' && !ds.some((d) => d.caps.ai)) return toast('指派的设备都没有加载 AI 引擎，不能做 AI 任务', 5000);
+    if (job.kind === 'js' && !ds.some((d) => d.caps.js)) return toast('指派的设备都没有开启程序检验', 5000);
+    job.meta = { ...(job.meta || {}), desc: ((job.meta && job.meta.desc) || '') + ' · 指派给 ' + ds.map((d) => d.name).join('、') };
+  }
   if (!S.conn || !S.conn.open) return toast('还没连上服务器，请稍候');
   const msg = { type: 'addJob', job, inputs };
   if (JSON.stringify(msg).length > 900000) return toast('任务内容太大（超过 900KB），请减少份数或输入内容', 5000);
   S.conn.send(msg);
+  if (S.targets.size) { S.targets.clear(); render(); }
   toast(`已发布：${job.title}（${inputs.length} 份）`);
   if (job.kind === 'ai') { aiTitleTouched = false; }
 }

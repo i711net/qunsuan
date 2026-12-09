@@ -126,6 +126,16 @@
         <div class="row"><label class="grow">模板 <select id="ai-tpl"></select></label></div>
         <label>任务名称（默认按主题自动生成，可改）<input id="ai-title"></label>
         <label>主题 / 待检验的问题（填入提示词的 <code>{{topic}}</code>）<textarea id="ai-topic" rows="3"></textarea></label>
+        <div class="split-box">
+          <div class="row" style="align-items:center">
+            <button type="button" id="btn-split" class="primary">🧠 第一步：AI 拆题</button>
+            <span class="small muted">先由强模型分析提问者真正想问什么，生成要判断的命题和针对性的分析角度。你可以修改后再发布。</span>
+          </div>
+          <div id="split-status" class="rep-status"></div>
+          <div id="split-result" class="split-result hidden"></div>
+        </div>
+        <label>要判断的命题（每行一个，最多 6 个；填了之后每台设备必须对每个命题给出唯一判断和把握度，不合格的自动打回重做）
+          <textarea id="ai-props" rows="3" placeholder="例如：&#10;长期吸烟是肺癌的病因（存在因果关系）&#10;长期吸烟必然导致肺癌"></textarea></label>
         <div class="row">
           <label>拆分方式
             <select id="ai-split">
@@ -148,6 +158,12 @@
           </div>
         </details>
         <div class="row">
+          <label>能力要求
+            <select id="ai-tier">
+              <option value="strong">强模型（在线 API 或 4B 以上本地模型）</option>
+              <option value="any">任意设备（包括手机小模型）</option>
+            </select>
+          </label>
           <label>每项交给几台设备 <input id="ai-red" type="number" min="1" max="5" value="1"></label>
           <label>单项超时（秒）<input id="ai-timeout" type="number" min="10" max="3600" value="600"></label>
         </div>

@@ -110,7 +110,21 @@ function check(input) {
 
 const SYS_MED = '你是严谨的医学与科学评审专家。用简体中文回答，条理清晰；不确定的地方直接说明，不编造文献和数据。';
 
+// props: true = 需要逐条判断命题（自动加判断格式 + 质检）；tier: strong = 只派给在线 API / 较大模型
 export const AI_TEMPLATES = [
+  {
+    id: 'smart',
+    name: '★ 智能拆题检验（推荐：先 AI 拆题，再分发）',
+    title: '智能检验',
+    split: 'lines',
+    topic: '长期抽烟与肺癌的必然性有没有关系',
+    items: '',
+    props: true, tier: 'strong', autoSplit: true,
+    system: SYS_MED,
+    prompt: '【提问者的问题】\n{{topic}}\n\n【你只负责这个角度】\n{{item}}\n\n要求：只围绕这个角度分析，开头先用一句话直接回答这个角度的问题；引用具体事实、数据或机制；不确定的地方直接说明，不编造研究和数字。',
+    summaryPrompt: '下面是多台设备从不同角度对同一问题的分析，以及各命题的判断统计。请：\n1) 先直接回答提问者的问题；\n2) 对每个命题给出最终判断和把握度，说明理由；\n3) 指出各角度之间的矛盾或互相支持之处；\n4) 列出仍需验证的关键问题。',
+    maxTokens: 1000,
+  },
   {
     id: 'theory',
     name: '多角度检验一个理论 / 假说',
@@ -119,12 +133,14 @@ export const AI_TEMPLATES = [
     topic: '长期每天少量饮酒能降低心血管疾病风险',
     items: '支持该理论的证据与机制\n反对证据、反例与混杂因素\n研究方法上的漏洞（偏倚、因果倒置、选择性报告等）\n适用人群与边界条件\n如果该理论成立，可以推出哪些可检验的预测\n临床实践中应如何对待这一说法',
     system: SYS_MED,
-    prompt: '【待检验的理论 / 问题】\n{{topic}}\n\n【你只负责这个角度】{{item}}\n\n请只从这个角度分析，不要面面俱到。输出格式：\n1. 核心结论（一句话）\n2. 依据（3~5 条）\n3. 判断：成立 / 部分成立 / 不成立 / 证据不足\n4. 把握度：0~100',
+    props: true, tier: 'strong',
+    prompt: '【待检验的理论 / 问题】\n{{topic}}\n\n【你只负责这个角度】{{item}}\n\n请只从这个角度分析，不要面面俱到。先写一句核心结论，再写 3~5 条依据。',
     summaryPrompt: '下面是多台设备分别从不同角度对同一理论的分析。请：\n1) 综合给出最终结论和把握度；\n2) 指出各角度之间的矛盾或互相支持之处；\n3) 列出仍需验证的关键问题。',
     maxTokens: 900,
   },
   {
     id: 'multi-solve',
+    tier: 'strong',
     name: '同一问题多次独立求解（多路探索，取共识）',
     title: '多路求解',
     split: 'repeat', count: 6,
@@ -137,6 +153,7 @@ export const AI_TEMPLATES = [
   },
   {
     id: 'make-questions',
+    tier: 'strong',
     name: '批量出题（每行一个知识点）',
     title: '批量出题',
     split: 'lines',
@@ -149,6 +166,7 @@ export const AI_TEMPLATES = [
   },
   {
     id: 'review-questions',
+    tier: 'strong',
     name: '批量审核题目（每道题之间空一行）',
     title: '题目审核',
     split: 'blank',

@@ -165,6 +165,40 @@ function scheduleRender() {
   setTimeout(() => { renderPending = false; render(); }, 250);
 }
 
+// ───────── 质检与命题判断 ─────────
+// 合格结果：执行成功，且没有被质检判为不合格
+const isGood = (r) => r.ok && (!r.qc || r.qc.pass);
+const VERDICT_WORDS = ['成立', '部分成立', '不成立', '证据不足'];
+
+function verdictStats(job) {
+  const props = (job.meta && job.meta.props) || [];
+  if (!props.length) return null;
+  const rows = props.map((p, k) => ({ L: String.fromCharCode(65 + k), p, cnt: Object.fromEntries(VERDICT_WORDS.map((w) => [w, 0])), cs: [] }));
+  for (const t of tasksOf(job.id)) {
+    for (const r of t.results) {
+      if (!isGood(r) || !r.qc || !r.qc.verdicts) continue;
+      for (const row of rows) {
+        const v = r.qc.verdicts[row.L];
+        if (v) { row.cnt[v.v]++; row.cs.push(v.c); }
+      }
+    }
+  }
+  for (const row of rows) {
+    row.n = row.cs.length;
+    row.avg = row.n ? Math.round(row.cs.reduce((a, b) => a + b, 0) / row.n) : 0;
+    row.top = row.n ? VERDICT_WORDS.reduce((a, b) => (row.cnt[b] > row.cnt[a] ? b : a)) : '';
+  }
+  return rows;
+}
+function verdictText(rows) {
+  return rows.map((r) => `命题${r.L}：${r.p}\n  → ${VERDICT_WORDS.map((w) => `${w} ${r.cnt[w]}`).join(' / ')}；平均把握度 ${r.avg}（${r.n} 份合格结果）`).join('\n');
+}
+function verdictHtml(rows) {
+  return `<table class="vtable"><thead><tr><th>命题</th>${VERDICT_WORDS.map((w) => `<th>${w}</th>`).join('')}<th>平均把握度</th><th>多数意见</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr><td><b>${r.L}</b> ${esc(r.p)}</td>${VERDICT_WORDS.map((w) => `<td>${r.cnt[w] || ''}</td>`).join('')}<td>${r.n ? r.avg : '-'}</td><td><b>${r.top || '-'}</b></td></tr>`).join('')}
+  </tbody></table>`;
+}
+
 // ───────── 渲染 ─────────
 const jobName = (j) => `#${j.no || '?'} ${j.title}`;
 const fileName = (j, suffix = '') => (`任务${j.no || ''}-${j.title}`.replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 60) + suffix);
@@ -175,19 +209,22 @@ function tasksOf(jobId) {
 }
 
 function jobStats(job) {
-  const st = { total: 0, done: 0, ok: 0, fail: 0, running: 0, counter: 0, ms: 0, msN: 0 };
+  const st = { total: 0, done: 0, ok: 0, fail: 0, running: 0, counter: 0, lowq: 0, ms: 0, msN: 0 };
   for (const t of S.tasks.values()) {
     if (t.jobId !== job.id) continue;
     st.total++;
     if (t.done) {
       st.done++;
-      const good = t.results.find((r) => r.ok);
+      const good = t.results.find(isGood);
       if (good) {
         st.ok++;
         if (good.out && typeof good.out === 'object' && good.out.pass === false) st.counter++;
       } else st.fail++;
     } else if (Object.keys(t.assigned).length) st.running++;
-    for (const r of t.results) if (r.ok) { st.ms += r.ms; st.msN++; }
+    for (const r of t.results) {
+      if (r.ok) { st.ms += r.ms; st.msN++; }
+      if (r.qc && !r.qc.pass) st.lowq++;
+    }
   }
   return st;
 }
@@ -210,7 +247,7 @@ function renderDevices() {
         <div><b>${esc(d.name)}</b> ${d.paused ? '<span class="pill warn">已暂停</span>' : ''}</div>
         <div class="muted small">
           ${d.caps.js ? '<span class="pill">程序</span>' : ''}
-          ${d.caps.ai ? `<span class="pill ai">AI · ${esc(d.engine)}</span>` : ''}
+          ${d.caps.ai ? `<span class="pill ai">AI · ${esc(d.engine)}</span>${d.caps.strong ? '<span class="pill ok">强模型</span>' : '<span class="pill">小模型</span>'}` : ''}
           ${!d.caps.js && !d.caps.ai ? '<span class="pill warn">无可用能力</span>' : ''}
         </div>
         ${d.cur && d.cur.length ? `<div class="dev-cur">⚙ ${d.cur.map((c) => `#${c.no} ${esc(short(c.title, 18))} 第${c.i + 1}份`).join('；')}${d.running > d.cur.length ? ' …' : ''}</div>`
@@ -235,13 +272,16 @@ function renderJobs() {
   if (!jobs.length) { $('#jobs').innerHTML = '<p class="muted">还没有任务。在上面选一个模板发布试试。</p>'; return; }
   const capJs = S.devices.filter((d) => d.caps.js && !d.paused).length;
   const capAi = S.devices.filter((d) => d.caps.ai && !d.paused).length;
+  const capStrong = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused).length;
   $('#jobs').innerHTML = jobs.map((j) => {
     const st = jobStats(j);
     const pct = st.total ? Math.round((st.done / st.total) * 100) : 0;
     const finished = st.total && st.done === st.total;
-    const capable = j.kind === 'ai' ? capAi : capJs;
+    const capable = j.kind === 'ai' ? (j.tier === 'strong' ? capStrong : capAi) : capJs;
     let warn = '';
-    if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai' ? '没有可运行 AI 的设备（节点需要先加载 AI 引擎）' : '没有在线设备';
+    if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai'
+      ? (j.tier === 'strong' && capAi ? '这个任务要求强模型，但在线设备都只有小模型。请让一台设备用在线 API，或把任务能力要求改成“任意设备”后重新发布' : '没有可运行 AI 的设备（节点需要先加载 AI 引擎）')
+      : '没有在线设备';
     else if (!finished && j.redundancy > capable) warn = `每份要 ${j.redundancy} 台设备，但只有 ${capable} 台能做，部分任务会一直等待`;
     return `
     <div class="job ${finished ? 'finished' : ''}">
@@ -259,11 +299,14 @@ function renderJobs() {
         <span>进行中 ${st.running}</span>
         <span class="ok">成功 ${st.ok}</span>
         ${st.counter ? `<span class="bad">不通过 ${st.counter}</span>` : ''}
+        ${st.lowq ? `<span class="warn">质检打回 ${st.lowq} 次</span>` : ''}
+        ${j.tier === 'strong' ? '<span class="muted">仅强模型</span>' : ''}
         ${st.fail ? `<span class="bad">出错 ${st.fail}</span>` : ''}
         ${st.msN ? `<span class="muted">平均 ${fmtMs(Math.round(st.ms / st.msN))}/份</span>` : ''}
         ${j.redundancy > 1 ? `<span class="muted">×${j.redundancy} 交叉验证</span>` : ''}
       </div>
       ${warn ? `<div class="warnline">⚠ ${esc(warn)}</div>` : ''}
+      ${(() => { const vr = verdictStats(j); return vr && vr.some((r) => r.n) ? `<div class="vline">${vr.map((r) => `<span><b>${r.L}</b> ${esc(short(r.p, 22))}：<b>${r.top}</b>（${r.cnt[r.top]}/${r.n}，把握度 ${r.avg}）</span>`).join('')}</div>` : ''; })()}
       <div class="btns">
         <button class="sm" data-act="results" data-id="${j.id}">查看结果</button>
         <button class="sm primary" data-act="summary" data-id="${j.id}">汇总</button>
@@ -309,7 +352,7 @@ function itemText(job, t) {
 function outText(v) { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); }
 
 function consistent(t) {
-  const oks = t.results.filter((r) => r.ok);
+  const oks = t.results.filter(isGood);
   if (oks.length < 2) return null;
   const a = JSON.stringify(oks[0].out);
   return oks.every((r) => JSON.stringify(r.out) === a);
@@ -321,33 +364,38 @@ function renderResults() {
   const all = tasksOf(job.id);
   const f = S.modal.filter;
   const list = all.filter((t) => {
-    const good = t.results.find((r) => r.ok);
+    const good = t.results.find(isGood);
     if (f === 'fail') return t.done && !good;
     if (f === 'counter') return good && good.out && good.out.pass === false;
     if (f === 'diff') return consistent(t) === false;
+    if (f === 'lowq') return t.results.some((r) => r.qc && !r.qc.pass);
     if (f === 'pending') return !t.done;
     return true;
   });
   const body = $('#m-body');
   const keepScroll = body.scrollTop;
   const openSet = new Set($$('details[open][data-k]', body).map((d) => d.dataset.k));
-  const filters = [['all', '全部'], ['pending', '未完成'], ['counter', '不通过(pass=false)'], ['fail', '出错'], ['diff', '交叉结果不一致']];
+  const filters = [['all', '全部'], ['pending', '未完成'], ['lowq', '质检不合格'], ['counter', '不通过(pass=false)'], ['fail', '出错'], ['diff', '交叉结果不一致']];
+  const vr = verdictStats(job);
   body.innerHTML = `
     <div class="filters">${filters.map(([k, n]) => `<button class="sm ${k === f ? 'primary' : 'ghost'}" data-filter="${k}">${n}</button>`).join('')}
       <span class="muted small">共 ${list.length} 项${list.length > 500 ? '，只显示前 500 项' : ''}</span></div>
+    ${vr ? verdictHtml(vr) : ''}
     <div class="results">
     ${list.slice(0, 500).map((t) => {
       const c = consistent(t);
-      const status = t.done ? (t.results.some((r) => r.ok) ? '<span class="pill ok">完成</span>' : '<span class="pill bad">出错</span>')
+      const status = t.done ? (t.results.some(isGood) ? '<span class="pill ok">完成</span>' : '<span class="pill bad">出错</span>')
         : Object.keys(t.assigned).length ? '<span class="pill wait">进行中</span>' : '<span class="pill">等待</span>';
       return `<div class="res-row">
         <div class="res-head"><b>#${t.i + 1}</b> ${status} ${c === false ? '<span class="pill bad">结果不一致</span>' : c ? '<span class="pill ok">一致</span>' : ''}
           <span class="muted small res-input">${esc(short(itemText(job, t), 120))}</span></div>
         ${t.results.map((r, k) => {
           const passBad = r.ok && r.out && r.out.pass === false;
+          const qcBad = r.qc && !r.qc.pass;
           const preview = r.ok ? short(r.out, 140) : r.err;
-          return `<details class="res ${r.ok ? (passBad ? 'counter' : '') : 'bad'}" data-k="${t.id}-${k}" ${openSet.has(t.id + '-' + k) ? 'open' : ''}>
-            <summary><span class="who">${esc(r.name)} · ${fmtMs(r.ms)}</span> ${esc(preview)}</summary>
+          const vchips = r.qc && r.qc.verdicts ? Object.entries(r.qc.verdicts).map(([L, v]) => `<span class="pill">${L} ${v.v} ${v.c}</span>`).join(' ') : '';
+          return `<details class="res ${qcBad ? 'lowq' : r.ok ? (passBad ? 'counter' : '') : 'bad'}" data-k="${t.id}-${k}" ${openSet.has(t.id + '-' + k) ? 'open' : ''}>
+            <summary><span class="who">${esc(r.name)} · ${fmtMs(r.ms)}</span> ${qcBad ? `<span class="pill bad">质检不合格：${esc(r.qc.reasons.join('；'))}</span> ` : vchips} ${esc(preview)}</summary>
             <pre>${esc(r.ok ? outText(r.out) : r.err)}</pre></details>`;
         }).join('')}
       </div>`;
@@ -365,7 +413,7 @@ $('#m-body').addEventListener('click', (e) => {
 function goodOutputs(job) {
   const tasks = tasksOf(job.id);
   const outputs = [];
-  for (const t of tasks) { const g = t.results.find((r) => r.ok); if (g) outputs.push(g.out); }
+  for (const t of tasks) { const g = t.results.find(isGood); if (g) outputs.push(g.out); }
   return { tasks, outputs };
 }
 
@@ -390,7 +438,8 @@ async function getHostEngine(onProgress) {
 async function summarize(job) {
   const { tasks, outputs } = goodOutputs(job);
   const st = jobStats(job);
-  const head = `<p class="muted">已完成 ${st.done}/${st.total}，成功 ${st.ok}${st.fail ? '，出错 ' + st.fail : ''}${st.done < st.total ? '（任务还没全部完成，以下是目前的汇总）' : ''}</p>`;
+  const vr0 = verdictStats(job);
+  const head = `<p class="muted">已完成 ${st.done}/${st.total}，合格 ${st.ok}${st.fail ? '，失败/不合格 ' + st.fail : ''}${st.lowq ? '，质检打回 ' + st.lowq + ' 次（不合格结果不参与汇总）' : ''}${st.done < st.total ? '（任务还没全部完成，以下是目前的汇总）' : ''}</p>${vr0 ? verdictHtml(vr0) : ''}`;
 
   if (job.kind === 'js') {
     const text = jsSummaryText(job, tasks, outputs);
@@ -411,9 +460,9 @@ function jsSummaryText(job, tasks, outputs) {
         const r = fn(outputs, tasks);
         text = typeof r === 'string' ? r : JSON.stringify(r, null, 2);
       } else {
-        const bad = tasks.filter((t) => { const g = t.results.find((r) => r.ok); return g && g.out && g.out.pass === false; });
+        const bad = tasks.filter((t) => { const g = t.results.find(isGood); return g && g.out && g.out.pass === false; });
         text = `成功执行 ${outputs.length} 份。\n通过(pass≠false)：${outputs.length - bad.length} 份\n不通过(pass=false)：${bad.length} 份`;
-        if (bad.length) text += '\n\n不通过的输入：\n' + bad.slice(0, 100).map((t) => `#${t.i + 1}  ${short(t.input, 200)}  →  ${short(t.results.find((r) => r.ok).out, 200)}`).join('\n');
+        if (bad.length) text += '\n\n不通过的输入：\n' + bad.slice(0, 100).map((t) => `#${t.i + 1}  ${short(t.input, 200)}  →  ${short(t.results.find(isGood).out, 200)}`).join('\n');
       }
     } catch (e) {
       text = '汇总函数出错：' + e.message;
@@ -429,14 +478,15 @@ function buildMaterial(job) {
   let material;
   if (job.kind === 'js') {
     material = '【程序汇总】\n' + jsSummaryText(job, tasks, outputs) + '\n\n【各份结果】\n' + tasks.map((t) => {
-      const g = t.results.find((r) => r.ok);
+      const g = t.results.find(isGood);
       if (!g) return '';
       items++; devs.add(g.name);
       return `#${t.i + 1} 输入 ${short(t.input, 120)} → ${short(g.out, 300)}（${g.name}）`;
     }).filter(Boolean).join('\n');
   } else {
-    material = tasks.map((t) => {
-      const oks = t.results.filter((r) => r.ok);
+    const vr = verdictStats(job);
+    material = (vr ? '【各命题的判断统计（来自合格结果）】\n' + verdictText(vr) + '\n\n=====\n\n' : '') + tasks.map((t) => {
+      const oks = t.results.filter(isGood);
       if (!oks.length) return '';
       items++; oks.forEach((r) => devs.add(r.name));
       return `【第 ${t.i + 1} 项：${itemText(job, t)}】\n` + oks.map((r) => `（${r.name}）\n${r.out}`).join('\n\n');
@@ -537,7 +587,7 @@ function checkSummaryWait() {
   if (!t) return;
   const job = S.jobs.get(m.jobId);
   if (t.done) {
-    const g = t.results.find((r) => r.ok);
+    const g = t.results.find(isGood);
     if (g) showSummaryText(job, g.out, '设备 ' + g.name);
     else { m.waitFor = null; sumStatus('设备汇总失败：' + (t.results[0] && t.results[0].err), 'bad'); }
   } else if (Object.keys(t.assigned).length) sumStatus('设备正在汇总…');
@@ -684,7 +734,7 @@ async function generateReport(job, via) {
       });
       const names = new Set();
       ts.forEach((t, k) => {
-        const g = t.results.find((r) => r.ok);
+        const g = t.results.find(isGood);
         if (g) names.add(g.name);
         sections[REPORT_SECTIONS[k].key] = g ? g.out : `（本章生成失败：${t.results[0] ? t.results[0].err : '未知原因'}）`;
       });
@@ -847,6 +897,10 @@ function applyAiTpl(id) {
   $('#ai-prompt').value = t.prompt;
   $('#ai-sumprompt').value = t.summaryPrompt;
   $('#ai-maxtok').value = t.maxTokens ?? 1024;
+  $('#ai-tier').value = t.tier || 'any';
+  $('#ai-props').value = t.id === 'theory' ? t.topic : '';
+  $('#split-result').classList.add('hidden');
+  $('#split-status').textContent = '';
   autoAiTitle();
   aiSplitShow();
 }
@@ -868,24 +922,124 @@ $('#ai-split').onchange = aiSplitShow;
 ['#ai-items', '#ai-count'].forEach((s) => $(s).addEventListener('input', aiPreview));
 applyAiTpl(AI_TEMPLATES[0].id);
 
+const SPLIT_SYS = '你是严谨的科研方法学和医学专家，擅长分析提问者的真实意图，把问题拆解成可以判断真假的命题和互不重复的分析角度。用简体中文。';
+function splitPrompt(topic) {
+  return `【提问者的问题】
+${topic}
+
+请完成三件事：
+1. 找出问题里最关键的概念（例如“必然性”“因果关系”“有效性”“安全性”），说明提问者真正想知道什么。注意区分容易混淆的意思，例如“有关系/是病因”和“必然导致”是两回事。
+2. 把问题改写成 1~3 个可以判断真假的明确命题（陈述句）。如果问题里含有两层意思，就拆成两个命题。
+3. 围绕提问者真正关心的那个关键概念，设计 4~8 个分析角度。每个角度一句话写清楚要回答的具体问题。不要套用“支持证据、反对证据、研究方法”这种通用模板，角度之间不要重复。
+
+只输出 JSON，不要输出任何其他文字：
+{"core":"关键概念","intent":"提问者真正想知道什么","propositions":["命题1","命题2"],"angles":[{"title":"角度名称","focus":"这个角度要回答的具体问题"}]}`;
+}
+
+function parseSplit(text) {
+  const m = String(text || '').match(/\{[\s\S]*\}/);
+  if (!m) throw new Error('AI 没有按要求输出 JSON');
+  let d;
+  try { d = JSON.parse(m[0]); } catch { throw new Error('AI 输出的 JSON 格式有误'); }
+  const props = (Array.isArray(d.propositions) ? d.propositions : []).map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
+  const angles = (Array.isArray(d.angles) ? d.angles : []).map((a) => typeof a === 'string' ? a : `${a.title || ''}：${a.focus || ''}`).map((x) => x.replace(/^：|：$/g, '').trim()).filter(Boolean).slice(0, 12);
+  if (!props.length || angles.length < 2) throw new Error('拆题结果不完整（命题或角度太少）');
+  return { core: String(d.core || ''), intent: String(d.intent || ''), props, angles };
+}
+
+async function doSplit() {
+  const topic = $('#ai-topic').value.trim();
+  if (!topic) return toast('请先填写问题');
+  const st = (t, cls = '') => { $('#split-status').className = 'rep-status ' + cls; $('#split-status').textContent = t; };
+  const btn = $('#btn-split');
+  btn.disabled = true;
+  try {
+    const hostCfg = hostEngineUI.get();
+    const strongDevs = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused);
+    const anyDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
+    const hostStrong = hostCfg.type === 'api' || (hostCfg.type === 'webllm' && /(4B|7B|8B)/.test(hostCfg.model || ''));
+    let text, by;
+    if (hostStrong || (hostCfg.type !== 'none' && !strongDevs.length)) {
+      st('主控 AI 正在拆题…');
+      const eng = await getHostEngine((txt, p) => st(`加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
+      text = await eng.chat(SPLIT_SYS, splitPrompt(topic), { temperature: 0.3, maxTokens: 1500 });
+      by = '主控 AI · ' + eng.label();
+    } else if (anyDevs.length) {
+      if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
+      const sid = 'sp' + Date.now().toString(36);
+      S.conn.send({ type: 'addJob', job: {
+        title: '拆题：' + short(topic, 24), kind: 'ai', system: SPLIT_SYS, prompt: splitPrompt(topic),
+        temperature: 0.3, maxTokens: 1500, redundancy: 1, timeout: 600, tier: strongDevs.length ? 'strong' : 'any',
+        meta: { splitId: sid, bigctx: true, desc: '分析问题、生成命题和分析角度' },
+      }, inputs: [''] });
+      st(`已交给${strongDevs.length ? '强模型' : ''}设备拆题，请稍候…${strongDevs.length ? '' : '（只有小模型设备，拆题质量可能较差，建议设置主控 AI 为在线 API）'}`);
+      const ts = await waitForJob((j) => j.meta && j.meta.splitId === sid, () => {});
+      const g = ts[0].results.find((r) => r.ok);
+      if (!g) throw new Error(ts[0].results[0] ? ts[0].results[0].err : '设备拆题失败');
+      text = g.out; by = '设备 ' + g.name;
+    } else {
+      throw new Error('没有可用的 AI：请在页面底部“主控 AI”里设置引擎，或让一台设备加载 AI 引擎');
+    }
+    const d = parseSplit(text);
+    $('#ai-props').value = d.props.join('\n');
+    $('#ai-items').value = d.angles.join('\n');
+    $('#ai-split').value = 'lines';
+    aiSplitShow();
+    $('#split-result').innerHTML = `
+      <div><b>关键概念：</b>${esc(d.core)}</div>
+      <div><b>提问者真正想知道：</b>${esc(d.intent)}</div>
+      <div><b>要判断的命题：</b>${d.props.map((p, k) => `<span class="pill">${String.fromCharCode(65 + k)}</span> ${esc(p)}`).join('　')}</div>
+      <div><b>分析角度：</b>${d.angles.length} 个，已填入下面的“拆分项”</div>
+      <div class="small muted">由 ${esc(by)} 拆题。请检查命题和角度是否符合你的意思，可以直接修改，然后点“发布任务”。</div>`;
+    $('#split-result').classList.remove('hidden');
+    st('');
+  } catch (e) {
+    st('拆题失败：' + e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('#btn-split').onclick = doSplit;
+
+// 自动附加在提示词后面的“逐条判断”要求
+function verdictBlock(props) {
+  return `
+
+【需要你判断的命题】
+${props.map((p, k) => `${String.fromCharCode(65 + k)}. ${p}`).join('\n')}
+
+【输出要求】先写分析正文。最后单独一行写“【判断】”，下面每个命题写一行，格式为“字母：结论｜把握度：数字”。
+结论只能从“成立”“部分成立”“不成立”“证据不足”这四个词里选一个，只写一个词，不要把几个选项都写上；把握度写 0 到 100 之间的整数。
+格式示意（X 是示意字母，请换成 ${props.map((_, k) => String.fromCharCode(65 + k)).join('、')}，结论按你的分析填写）：
+X：不成立｜把握度：35`;
+}
+
 $('#form-ai').onsubmit = (e) => {
   e.preventDefault();
   const inputs = aiInputs();
-  if (!inputs.length) return toast('没有拆分项');
+  const tplId = $('#ai-tpl').value;
   const topic = $('#ai-topic').value.trim();
+  let props = $('#ai-props').value.split('\n').map((x) => x.trim()).filter(Boolean).slice(0, 6);
+  if (tplId === 'smart' && !inputs.length) return toast('请先点“🧠 AI 拆题”，或自己在“拆分项”里填写分析角度', 4000);
+  if (!inputs.length) return toast('没有拆分项');
+  if (tplId === 'theory' && !props.length && topic) props = [topic];
+  const split = $('#ai-split').value;
   const tpl = $('#ai-prompt').value;
-  if (!tpl.includes('{{item}}') && $('#ai-split').value !== 'repeat') toast('提示：提示词模板里没有 {{item}}，各项内容不会传给 AI', 4000);
+  if (!tpl.includes('{{item}}') && split !== 'repeat') toast('提示：提示词模板里没有 {{item}}，各项内容不会传给 AI', 4000);
+  let prompt = tpl.split('{{topic}}').join(topic);
+  if (props.length) prompt += verdictBlock(props);
+  const qc = props.length || split !== 'repeat' ? { props: props.length, angle: split !== 'repeat' } : null;
   publish({
     title: $('#ai-title').value.trim() || 'AI 分析', kind: 'ai',
     system: $('#ai-system').value,
-    prompt: tpl.split('{{topic}}').join(topic),
+    prompt, qc, tier: $('#ai-tier').value,
     temperature: +$('#ai-temp').value,
     maxTokens: +$('#ai-maxtok').value || 1024,
     redundancy: +$('#ai-red').value || 1,
     timeout: +$('#ai-timeout').value || 600,
     meta: {
-      topic, summaryPrompt: $('#ai-sumprompt').value,
-      desc: `${$('#ai-tpl').selectedOptions[0].text} · ${inputs.length} 项${topic ? ' · 问题：' + topic.replace(/\s+/g, ' ').slice(0, 80) : ''}`,
+      topic, props, summaryPrompt: $('#ai-sumprompt').value,
+      desc: `${$('#ai-tpl').selectedOptions[0].text.replace(/^★\s*/, '')} · ${inputs.length} 项${props.length ? ' · ' + props.length + ' 个命题' : ''}${topic ? ' · 问题：' + topic.replace(/\s+/g, ' ').slice(0, 80) : ''}`,
     },
   }, inputs);
 };

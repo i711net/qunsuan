@@ -73,6 +73,9 @@ function refreshBanner() {
     const r = [...running.values()][0].task;
     return setBanner('busy', `⚙ 正在处理 ${running.size} 个任务${queue.length ? '，排队 ' + queue.length : ''}<br><small>#${r.no} ${esc(r.title || '')}</small>`);
   }
+  if (pending.ai > 0 && aiReady && !engine.isStrong && pending.aiStrong >= pending.ai) {
+    return setBanner('warn', `ℹ 房间里的 ${pending.ai} 项 AI 任务要求<b>强模型</b>，本机是小模型，不会接这些任务<br><small>需要的话请在“本机能力”里改用在线 API（如 DeepSeek / ChatAnywhere），程序检验任务照常可接</small>`);
+  }
   if (pending.ai > 0 && !aiReady) {
     return setBanner('warn', `⚠ 房间里有 ${pending.ai} 项 <b>AI 任务</b>在等，本机还没加载 AI 引擎<br><small>在下面“本机能力”里选好 AI 引擎，点“加载 AI 引擎”</small>`);
   }
@@ -128,7 +131,7 @@ function sendHello() {
     dev: dev.dev,
     engine: engine && engine.ready ? engine.label() : '',
     paused,
-    caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready), big: !!(engine && engine.ready && engine.type === 'api') },
+    caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready), big: !!(engine && engine.ready && engine.type === 'api'), strong: !!(engine && engine.ready && engine.isStrong) },
     credit: { js: free('js'), ai: free('ai') },
     running: [...running.keys(), ...queue.map((t) => t.id)],
   });
@@ -176,6 +179,9 @@ function onMsg(m) {
   if (m.type === 'task') onTask(m.task);
   else if (m.type === 'cancel') onCancel(m.ids || []);
   else if (m.type === 'error') log('服务端：' + m.message, 'bad');
+  else if (m.type === 'qcFail') {
+    log(`质检不合格，已改派给其他设备：${(m.reasons || []).join('；')}`, 'warn');
+  }
   else if (m.type === 'room') {
     const hadAiWaiting = pending.ai > 0;
     pending = m.pending;
@@ -339,7 +345,7 @@ const engineUI = mountEngineConfig($('#engine'), { storeKey: 'qs.nodeEngine', ti
 function engineState() {
   refreshBanner();
   const s = $('#engine-state');
-  if (engine && engine.ready) { s.className = 'small ok'; s.textContent = 'AI：已就绪 · ' + engine.label(); }
+  if (engine && engine.ready) { s.className = 'small ok'; s.textContent = 'AI：已就绪 · ' + engine.label() + (engine.isStrong ? '（强模型，可接分析任务）' : '（小模型，只接“任意设备”的 AI 任务）'); }
   else { s.className = 'small muted'; s.textContent = 'AI：未启用'; }
 }
 

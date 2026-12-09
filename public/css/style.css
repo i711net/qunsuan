@@ -188,3 +188,15 @@ body.embed .log { max-height: 160px; }
 .report th { background: #f1f5f9; }
 .report blockquote { border-left: 4px solid #cbd5e1; margin: 8px 0; padding: 4px 12px; color: #475569; }
 .report .final { background: #f0f7ff; border: 1px solid #bfdbfe; padding: 2px 16px 12px; border-radius: 10px; margin-top: 20px; }
+
+/* 拆题、命题判断、质检 */
+.split-box { border: 1px dashed #93c5fd; background: #f8fbff; border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+.split-box button { margin-bottom: 0; }
+.split-result { margin-top: 8px; font-size: 14px; display: flex; flex-direction: column; gap: 4px; }
+.vtable { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0 12px; }
+.vtable th, .vtable td { border: 1px solid var(--line); padding: 5px 8px; text-align: center; }
+.vtable td:first-child { text-align: left; }
+.vtable th { background: #f1f5f9; }
+.vline { display: flex; flex-direction: column; gap: 2px; font-size: 13px; margin-top: 6px; color: #334155; }
+details.res.lowq summary { color: #94a3b8; }
+details.res.lowq pre { opacity: .7; }

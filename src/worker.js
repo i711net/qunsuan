@@ -95,6 +95,57 @@ async function proxy(request) {
   }
 }
 
+// ───────────────────────── 质检 ─────────────────────────
+function isGood(r) { return r.ok && (!r.qc || r.qc.pass); }
+
+const VERDICTS = ['部分成立', '不成立', '证据不足', '成立'];
+
+function bigrams(s) {
+  const cjk = String(s || '').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, ' ');
+  const set = new Set();
+  for (const part of cjk.split(/\s+/)) for (let i = 0; i + 1 < part.length; i++) set.add(part.slice(i, i + 2));
+  return set;
+}
+
+// 检查 AI 结果：命题是否逐条给出唯一判断 + 把握度；是否回应了本角度
+function qcCheck(job, t, out) {
+  const text = typeof out === 'string' ? out : JSON.stringify(out || '');
+  const reasons = [];
+  const verdicts = {};
+  if (text.replace(/\s/g, '').length < 60) reasons.push('内容太短');
+  const n = job.qc.props;
+  if (n > 0) {
+    const idx = text.lastIndexOf('【判断】');
+    const seg = idx >= 0 ? text.slice(idx) : text;
+    for (let k = 0; k < n; k++) {
+      const L = String.fromCharCode(65 + k);
+      const re = new RegExp('(?:^|\\n)[\\s*>#-]*(?:命题)?' + L + '\\s*[：:．.、)]\\s*([^\\n]*)', 'g');
+      const all = [...seg.matchAll(re)];
+      if (!all.length) { reasons.push(`命题${L}没有给出判断`); continue; }
+      const line = all[all.length - 1][1];
+      const found = [];
+      let rest = line;
+      for (const w of VERDICTS) if (rest.includes(w)) { found.push(w); rest = rest.split(w).join(''); }
+      if (found.length !== 1) {
+        reasons.push(found.length ? `命题${L}的判断不唯一（${found.join('/')}）` : `命题${L}的判断不是四个选项之一`);
+        continue;
+      }
+      const c = line.match(/把握度\s*[：:]?\s*(\d{1,3})/);
+      if (!c || +c[1] > 100) { reasons.push(`命题${L}缺少 0~100 的把握度`); continue; }
+      verdicts[L] = { v: found[0], c: +c[1] };
+    }
+  }
+  if (job.qc.angle && typeof t.input === 'string' && t.input.trim()) {
+    const topic = bigrams((job.meta && job.meta.topic) || '');
+    const own = [...bigrams(t.input)].filter((b) => !topic.has(b));
+    if (own.length >= 3) {
+      const hit = own.filter((b) => text.includes(b)).length;
+      if (hit < 2) reasons.push('没有围绕自己负责的角度回答');
+    }
+  }
+  return { pass: reasons.length === 0, reasons, verdicts };
+}
+
 // ───────────────────────── 房间（任务中心） ─────────────────────────
 export class Room extends DurableObject {
   constructor(ctx, env) {
@@ -247,6 +298,10 @@ export class Room extends DurableObject {
           redundancy: clampInt(j.redundancy, 1, 5, 1),
           temperature: clampNum(j.temperature, 0, 2, 0.7),
           maxTokens: clampInt(j.maxTokens, 64, 8192, 1024),
+          // 质检：props = 需要逐条判断的命题数；angle = 是否检查回应了本角度
+          qc: kind === 'ai' && j.qc ? { props: clampInt(j.qc.props, 0, 6, 0), angle: !!j.qc.angle } : null,
+          // 能力要求：strong = 只派给在线 API / 较大模型的设备
+          tier: j.tier === 'strong' ? 'strong' : 'any',
           paused: false,
           created: Date.now(),
           total: inputs.length,
@@ -277,7 +332,7 @@ export class Room extends DurableObject {
         for (const t of this.tasks.values()) {
           if (t.jobId !== job.id) continue;
           const before = t.results.length;
-          t.results = t.results.filter((r) => r.ok);
+          t.results = t.results.filter((r) => isGood(r));
           if (t.results.length !== before) {
             t.done = t.results.length >= job.redundancy;
             this.markDirty(t);
@@ -324,7 +379,7 @@ export class Room extends DurableObject {
         att.dev = String(m.dev || '').slice(0, 20);
         att.engine = String(m.engine || '').slice(0, 80);
         att.paused = !!m.paused;
-        att.caps = { js: !!(m.caps && m.caps.js), ai: !!(m.caps && m.caps.ai), big: !!(m.caps && m.caps.big) };
+        att.caps = { js: !!(m.caps && m.caps.js), ai: !!(m.caps && m.caps.ai), big: !!(m.caps && m.caps.big), strong: !!(m.caps && m.caps.strong) };
         att.credit = { js: clampInt(m.credit && m.credit.js, 0, 64, 0), ai: clampInt(m.credit && m.credit.ai, 0, 16, 0) };
         ws.serializeAttachment(att);
 
@@ -368,15 +423,17 @@ export class Room extends DurableObject {
           let out = m.output === undefined ? null : m.output;
           const s = JSON.stringify(out);
           if (s && s.length > MAX_OUTPUT_CHARS) out = s.slice(0, MAX_OUTPUT_CHARS) + '…（已截断）';
-          t.results.push({
+          const r = {
             node: att.id, name: att.name, ok: !!m.ok, out,
             err: m.error ? String(m.error).slice(0, 800) : '',
             ms: clampInt(m.ms, 0, 1e9, 0), at: Date.now(),
-          });
-          if (t.results.length >= job.redundancy) {
-            t.done = true;
-            for (const nid of Object.keys(t.assigned)) this.sendToNode(nid, { type: 'cancel', ids: [t.id] });
-            t.assigned = {};
+          };
+          if (r.ok && job.qc) r.qc = qcCheck(job, t, out);
+          t.results.push(r);
+          if (this.isFinished(t, job)) this.finish(t);
+          else if (r.qc && !r.qc.pass) {
+            // 质检不合格：通知节点，任务自动改派给别的设备
+            this.send(ws, { type: 'qcFail', taskId: t.id, reasons: r.qc.reasons });
           }
         }
         this.markDirty(t);
@@ -387,10 +444,35 @@ export class Room extends DurableObject {
   }
 
   // ───────── 派发任务 ─────────
+  // 每份最多尝试次数：有质检的任务允许额外 2 次重做
+  maxAttempts(job) { return job.redundancy + (job.qc ? 2 : 0); }
+
+  isFinished(t, job) {
+    const good = t.results.filter(isGood).length;
+    return good >= job.redundancy || t.results.length >= this.maxAttempts(job);
+  }
+
+  finish(t) {
+    t.done = true;
+    for (const nid of Object.keys(t.assigned)) this.sendToNode(nid, { type: 'cancel', ids: [t.id] });
+    t.assigned = {};
+    this.markDirty(t);
+  }
+
   slotsLeft(t) {
     const job = this.jobs.get(t.jobId);
     if (!job) return 0;
-    return job.redundancy - t.results.length - Object.keys(t.assigned).length;
+    const good = t.results.filter(isGood).length;
+    const assigned = Object.keys(t.assigned).length;
+    return Math.min(job.redundancy - good, this.maxAttempts(job) - t.results.length) - assigned;
+  }
+
+  // 这台设备能不能做这个任务
+  canTake(att, job, hasBig) {
+    if (!att.caps[job.kind]) return false;
+    if (job.kind === 'ai' && job.tier === 'strong' && !att.caps.strong) return false;
+    if (hasBig && job.meta && job.meta.bigctx && !att.caps.big) return false;
+    return true;
   }
 
   openNodes(needHello = true) {
@@ -428,9 +510,7 @@ export class Room extends DurableObject {
           const list = pending[kind];
           const idx = list.findIndex((t) => {
             if (t.assigned[s.att.id] || t.results.some((r) => r.node === s.att.id)) return false;
-            const j = this.jobs.get(t.jobId);
-            if (hasBig && j.meta && j.meta.bigctx && !s.att.caps.big) return false;
-            return true;
+            return this.canTake(s.att, this.jobs.get(t.jobId), hasBig);
           });
           if (idx < 0) continue;
           const t = list[idx];
@@ -445,6 +525,14 @@ export class Room extends DurableObject {
       }
     }
     for (const s of socks) if (s.changed) s.ws.serializeAttachment(s.att);
+
+    // 在线的合格设备都试过了还是不合格：收尾（保留结果，标为低质量），避免一直卡住
+    for (const t of [...pending.js, ...pending.ai]) {
+      if (t.done || Object.keys(t.assigned).length || !t.results.length) continue;
+      const job = this.jobs.get(t.jobId);
+      const able = socks.filter((s) => this.canTake(s.att, job, hasBig));
+      if (able.length && able.every((s) => t.results.some((r) => r.node === s.att.id))) this.finish(t);
+    }
     this.devDirty = true;
     this.needAlarm = true;
   }
@@ -499,13 +587,14 @@ export class Room extends DurableObject {
 
   // 告诉所有节点：房间里还有多少任务在等（节点据此提示“需要加载 AI 引擎”等）
   pendingInfo() {
-    const p = { js: 0, ai: 0, jobs: [] };
+    const p = { js: 0, ai: 0, aiStrong: 0, jobs: [] };
     const seen = new Set();
     for (const t of this.tasks.values()) {
       if (t.done) continue;
       const j = this.jobs.get(t.jobId);
       if (!j || j.paused) continue;
       p[j.kind]++;
+      if (j.kind === 'ai' && j.tier === 'strong') p.aiStrong++;
       if (!seen.has(j.id) && p.jobs.length < 5) { seen.add(j.id); p.jobs.push({ no: j.no || 0, title: j.title, kind: j.kind }); }
     }
     return p;

@@ -59,6 +59,8 @@ export class Engine {
   }
   get type() { return this.cfg.type; }
   get maxConcurrency() { return this.type === 'webllm' ? 1 : 8; }
+  // 强模型：在线 API / Ollama，或 4B 以上的浏览器模型。分析类任务只派给强模型
+  get isStrong() { return this.type === 'api' || (this.type === 'webllm' && /(4B|7B|8B)/.test(this.cfg.model || '')); }
   // 一次能塞进去的大约字数（浏览器小模型上下文短）
   get maxInputChars() { return this.type === 'webllm' ? 5000 : 60000; }
 

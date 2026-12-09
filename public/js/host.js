@@ -1027,31 +1027,89 @@ $('#ai-split').onchange = aiSplitShow;
 applyAiTpl(AI_TEMPLATES[0].id);
 
 const SPLIT_SYS = '你是严谨的科研方法学和医学专家，擅长分析提问者的真实意图，把问题拆解成可以判断真假的命题和互不重复的分析角度。用简体中文。';
-function splitPrompt(topic) {
+function splitPrompt(topic, strict = false) {
   return `【提问者的问题】
 ${topic}
 
-请完成三件事：
-1. 找出问题里最关键的概念（例如“必然性”“因果关系”“有效性”“安全性”），说明提问者真正想知道什么。注意区分容易混淆的意思，例如“有关系/是病因”和“必然导致”是两回事。
+请完成四件事：
+1. 找出问题里最关键的概念（例如：必然性、因果关系、有效性、安全性），说明提问者真正想知道什么。注意区分容易混淆的意思，例如“有关系 / 是病因”和“必然导致”是两回事。
 2. 把问题改写成 1~3 个可以判断真假的明确命题（陈述句）。如果问题里含有两层意思，就拆成两个命题。
-3. 围绕提问者真正关心的那个关键概念，设计 4~8 个分析角度。每个角度一句话写清楚要回答的具体问题。不要套用“支持证据、反对证据、研究方法”这种通用模板，角度之间不要重复。
+3. 围绕提问者真正关心的那个关键概念，设计 4~8 个分析角度。不要套用“支持证据、反对证据、研究方法”这种通用模板，角度之间不要重复。
+4. 写 3~6 组英文医学文献检索词（每组 2~5 个英文单词），用来到 PubMed 检索支持和反对的证据。
 
-只输出 JSON，不要输出任何其他文字：
-{"core":"关键概念","intent":"提问者真正想知道什么","propositions":["命题1","命题2"],"angles":[{"title":"角度名称","focus":"这个角度要回答的具体问题"}],"keywords":["english search terms 1","english search terms 2"]}
-
-另外：keywords 写 3~6 组英文医学文献检索词（每组 2~5 个英文单词），用来到 PubMed 检索支持和反对的证据。`;
+严格按下面的格式输出，每项单独一行，行首的标签照写，不要加编号、不要加粗、不要输出其他内容：
+关键概念：……
+真正想知道：……
+命题：……（每个命题一行，可以有 1~3 行）
+角度：角度名称｜这个角度要回答的具体问题（每个角度一行，4~8 行）
+检索词：英文检索词（每组一行，3~6 行）${strict ? '\n\n注意：上一次的输出格式不对。这次只输出上面这些带标签的行，第一行必须以“关键概念：”开头。' : ''}`;
 }
 
+// 解析拆题结果：优先读逐行格式；AI 仍输出 JSON 时自动修复常见错误再读
 function parseSplit(text) {
-  const m = String(text || '').match(/\{[\s\S]*\}/);
-  if (!m) throw new Error('AI 没有按要求输出 JSON');
-  let d;
-  try { d = JSON.parse(m[0]); } catch { throw new Error('AI 输出的 JSON 格式有误'); }
-  const props = (Array.isArray(d.propositions) ? d.propositions : []).map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
-  const angles = (Array.isArray(d.angles) ? d.angles : []).map((a) => typeof a === 'string' ? a : `${a.title || ''}：${a.focus || ''}`).map((x) => x.replace(/^：|：$/g, '').trim()).filter(Boolean).slice(0, 12);
-  if (!props.length || angles.length < 2) throw new Error('拆题结果不完整（命题或角度太少）');
-  const keywords = (Array.isArray(d.keywords) ? d.keywords : []).map((x) => String(x).trim()).filter((x) => /[a-z]/i.test(x)).slice(0, 8);
-  return { core: String(d.core || ''), intent: String(d.intent || ''), props, angles, keywords };
+  const raw = String(text || '');
+  const d = { core: '', intent: '', props: [], angles: [], keywords: [] };
+  for (let line of raw.split('\n')) {
+    line = line.trim().replace(/^[-*#>\d.、)\s]+/, '').replace(/\*\*/g, '').trim();
+    const m = line.match(/^(关键概念|真正想知道|提问者真正想知道|命题|角度|分析角度|检索词|关键词)\s*[A-Za-z0-9]*\s*[：:]\s*(.+)$/);
+    if (!m) continue;
+    const v = m[2].trim();
+    if (m[1] === '关键概念') d.core = v;
+    else if (/想知道/.test(m[1])) d.intent = v;
+    else if (m[1] === '命题') d.props.push(v);
+    else if (/角度/.test(m[1])) d.angles.push(v.replace(/\s*[|｜]\s*/, '：'));
+    else d.keywords.push(v);
+  }
+  if (d.props.length && d.angles.length >= 2) return finishSplit(d);
+
+  // 兜底：JSON 格式（自动修复中文引号、代码块、多余逗号）
+  let j = null;
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start >= 0 && end > start) {
+    let t = raw.slice(start, end + 1)
+      .replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
+      .replace(/,\s*([}\]])/g, '$1');
+    try { j = JSON.parse(t); } catch {
+      try { j = JSON.parse(fixInnerQuotes(t)); } catch { j = null; }
+    }
+  }
+  if (j) {
+    d.core = String(j.core || '');
+    d.intent = String(j.intent || '');
+    d.props = Array.isArray(j.propositions) ? j.propositions.map(String) : [];
+    d.angles = (Array.isArray(j.angles) ? j.angles : []).map((a) => typeof a === 'string' ? a : `${a.title || ''}：${a.focus || ''}`);
+    d.keywords = Array.isArray(j.keywords) ? j.keywords.map(String) : [];
+    if (d.props.length && d.angles.length >= 2) return finishSplit(d);
+  }
+  const err = new Error('AI 的输出不符合拆题格式（命题或角度没找到）');
+  err.raw = raw;
+  throw err;
+}
+
+// 字符串里夹着没转义的英文双引号：逐字判断，后面紧跟 , : } ] 的才算字符串结束，其余换成中文引号
+function fixInnerQuotes(t) {
+  let out = '';
+  let inStr = false;
+  let open = true;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (c === '\\' && inStr) { out += c + (t[i + 1] || ''); i++; continue; }
+    if (c !== '"') { out += c; continue; }
+    if (!inStr) { inStr = true; out += c; continue; }
+    const rest = t.slice(i + 1).match(/^\s*(.)/);
+    if (!rest || /[,:}\]]/.test(rest[1])) { inStr = false; out += c; continue; }
+    out += open ? '“' : '”';
+    open = !open;
+  }
+  return out;
+}
+
+function finishSplit(d) {
+  const props = d.props.map((x) => x.trim()).filter(Boolean).slice(0, 6);
+  const angles = d.angles.map((x) => x.replace(/^：|：$/g, '').trim()).filter(Boolean).slice(0, 12);
+  const keywords = d.keywords.map((x) => x.trim()).filter((x) => /[a-z]/i.test(x)).slice(0, 8);
+  return { core: d.core, intent: d.intent, props, angles, keywords };
 }
 
 // 拆题：优先主控强模型，其次在线的强模型设备
@@ -1066,6 +1124,11 @@ async function splitQuestion(topic, st) {
     const eng = await getHostEngine((txt, p) => st(`加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
     text = await eng.chat(SPLIT_SYS, splitPrompt(topic), { temperature: 0.3, maxTokens: 1500 });
     by = '主控 AI · ' + eng.label();
+    try { return { d: parseSplit(text), by }; } catch (e1) {
+      st('拆题格式不对，自动重试一次…');
+      const text2 = await eng.chat(SPLIT_SYS, splitPrompt(topic, true), { temperature: 0.1, maxTokens: 1500 });
+      try { return { d: parseSplit(text2), by }; } catch (e2) { e2.raw = text2 || text; throw e2; }
+    }
   } else if (anyDevs.length) {
     if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
     const sid = 'sp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
@@ -1082,7 +1145,7 @@ async function splitQuestion(topic, st) {
   } else {
     throw new Error('没有可用的 AI：请在页面底部“主控 AI”里设置引擎，或让一台设备加载 AI 引擎');
   }
-  return { d: parseSplit(text), by };
+  return { d: parseSplit(text), by }; // 设备拆题（失败时 parseSplit 会带上原始输出）
 }
 
 async function doSplit() {
@@ -1111,6 +1174,11 @@ async function doSplit() {
     st('');
   } catch (e) {
     st('拆题失败：' + e.message, 'bad');
+    if (e.raw) {
+      $('#split-result').innerHTML = `<details open><summary>AI 的原始输出（可以看看它写了什么）</summary><pre>${esc(String(e.raw).slice(0, 3000))}</pre></details>
+        <div class="small muted">可以再点一次“AI 拆题”，或者手动在下面填写“要判断的命题”和“拆分项”后发布。</div>`;
+      $('#split-result').classList.remove('hidden');
+    }
   } finally {
     btn.disabled = false;
   }

@@ -147,6 +147,7 @@
             <label class="chk" style="margin:0"><input type="checkbox" id="pl-report" checked> 生成完整报告</label>
             <span class="small muted">自动完成：拆题 → 检索文献 → 多角度分析（强模型并行）→ 总结报告。没有强模型设备时自动用主控 AI。</span>
           </div>
+          <div id="split-who" class="small" style="margin-top:6px"></div>
           <div id="split-status" class="rep-status"></div>
           <div id="split-result" class="split-result hidden"></div>
         </div>
@@ -207,7 +208,8 @@
 
     <!-- 主控 AI -->
     <section class="card">
-      <h2>主控 AI（用于汇总 AI 任务的结果）</h2>
+      <h2>主控 AI（用于拆题、汇总、报告，以及“本机算力”）</h2>
+      <div id="host-engine-note" class="target-note hidden"></div>
       <div id="host-engine" class="engine"></div>
     </section>
   </div>

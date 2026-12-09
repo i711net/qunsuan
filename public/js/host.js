@@ -2,7 +2,7 @@
 import { $, $$, esc, short, fmtMs, store, toast, download, copyText, Conn, CLOSE_REASON, DEV_ICON } from './common.js';
 import { JS_TEMPLATES, AI_TEMPLATES } from './templates.js';
 import { Engine, mountEngineConfig, removeRepeats } from './engine.js';
-import { REPORT_SECTIONS, SUMMARY_SECTION, REPORT_SYSTEM_SUFFIX, sectionPrompt, summaryPrompt, mdToHtml, reportHtmlDoc } from './report.js';
+import { REPORT_SECTIONS as RS_JUDGE, SUMMARY_SECTION as SUM_JUDGE, REPORT_SECTIONS_DESC, SUMMARY_SECTION_DESC, REPORT_SYSTEM_SUFFIX, sectionPrompt, summaryPrompt, mdToHtml, reportHtmlDoc } from './report.js';
 
 const S = {
   targets: new Set(), // 主控指派的设备 id
@@ -235,8 +235,25 @@ function jobStats(job) {
   return st;
 }
 
+function renderAiHints() {
+  const w = $('#split-who');
+  if (!w) return;
+  let txt;
+  try { txt = splitWho(); } catch { return; } // 页面初始化未完成时跳过
+  w.textContent = txt;
+  w.className = 'small ' + (txt.startsWith('⚠') ? 'bad' : 'muted');
+  const c = hostEngineUI.get();
+  const note = $('#host-engine-note');
+  const small = c.type === 'webllm' && !isStrongCfg(c);
+  note.classList.toggle('hidden', !small && c.type !== 'none');
+  note.innerHTML = small
+    ? '⚠ 现在主控 AI 是<b>浏览器小模型</b>：它做不好拆题、汇总和报告（会复述题目、内容错误），“本机算力”也会接不到分析任务。建议改成<b>在线 API → ChatAnywhere（不勾中转）或 DeepSeek</b>。'
+    : c.type === 'none' ? '还没有设置主控 AI。拆题、一键全流程、汇总、报告都需要它（或者一台用在线 API 的设备）。' : '';
+}
+
 function render() {
   refreshImportList();
+  renderAiHints();
   renderAsks();
   renderDevices();
   renderJobs();
@@ -724,6 +741,7 @@ function repLog(job, text, cls = '') {
 }
 
 function openReport(job) {
+  useReportKind(job);
   S.modal = { kind: 'report', jobId: job.id };
   openModal('分析报告 · ' + jobName(job));
   let saved = store.get('qs.report.' + job.id);
@@ -781,7 +799,17 @@ function showReport(job, rep) {
   };
 }
 
+// 判断型问题用“正反资料”结构；梳理 / 比较 / 方案型问题用“分方面梳理 + 总览表”结构
+let REPORT_SECTIONS = RS_JUDGE, SUMMARY_SECTION = SUM_JUDGE;
+function useReportKind(job) {
+  const m = job.meta || {};
+  const judge = job.kind === 'js' || (m.props && m.props.length > 0) || !m.qtype || m.qtype === '判断';
+  REPORT_SECTIONS = judge ? RS_JUDGE : REPORT_SECTIONS_DESC;
+  SUMMARY_SECTION = judge ? SUM_JUDGE : SUMMARY_SECTION_DESC;
+}
+
 async function generateReport(job, via) {
+  useReportKind(job);
   const { material, items, devices } = buildMaterial(job);
   if (!items) return;
   const topic = (job.meta && job.meta.topic) || '';
@@ -1031,36 +1059,39 @@ function splitPrompt(topic, strict = false) {
   return `【提问者的问题】
 ${topic}
 
-请完成四件事：
-1. 找出问题里最关键的概念（例如：必然性、因果关系、有效性、安全性），说明提问者真正想知道什么。注意区分容易混淆的意思，例如“有关系 / 是病因”和“必然导致”是两回事。
-2. 把问题改写成 1~3 个可以判断真假的明确命题（陈述句）。如果问题里含有两层意思，就拆成两个命题。
-3. 围绕提问者真正关心的那个关键概念，设计 4~8 个分析角度。不要套用“支持证据、反对证据、研究方法”这种通用模板，角度之间不要重复。
-4. 写 3~6 组英文医学文献检索词（每组 2~5 个英文单词），用来到 PubMed 检索支持和反对的证据。
+请完成以下几件事：
+1. 判断问题类型，只能是以下四种之一：判断型（判断某个说法对不对、是否成立）、梳理型（梳理事实、经过、时间线、介绍某个事物）、比较型（比较几个对象的异同优劣）、方案型（问怎么做、怎么解决）。
+2. 找出问题里最关键的概念，说明提问者真正想知道什么。注意区分容易混淆的意思，例如“有关系”和“必然导致”是两回事。
+3. 只有判断型问题才写命题：把问题改写成 1~3 个可以判断真假的陈述句。其他类型的问题，命题写“无”。
+4. 围绕提问者真正关心的内容，设计 4~8 个分析角度，每个角度写清楚要回答的具体问题，角度之间不要重复。梳理型问题可以按时期、方面或线索来分角度。
+5. 只有医学、生命科学、健康类问题才写 3~6 组英文文献检索词（每组 2~5 个英文单词）；其他问题检索词写“无”。
 
 严格按下面的格式输出，每项单独一行，行首的标签照写，不要加编号、不要加粗、不要输出其他内容：
+问题类型：判断型 / 梳理型 / 比较型 / 方案型（选一个）
 关键概念：……
 真正想知道：……
-命题：……（每个命题一行，可以有 1~3 行）
-角度：角度名称｜这个角度要回答的具体问题（每个角度一行，4~8 行）
-检索词：英文检索词（每组一行，3~6 行）${strict ? '\n\n注意：上一次的输出格式不对。这次只输出上面这些带标签的行，第一行必须以“关键概念：”开头。' : ''}`;
+命题：……（判断型写 1~3 行；其他类型只写一行“命题：无”）
+角度：角度名称｜这个角度要回答的具体问题（4~8 行，每个角度一行）
+检索词：……（医学问题写 3~6 行英文；其他问题写一行“检索词：无”）${strict ? '\n\n注意：上一次的输出不符合要求。这次只输出上面这些带标签的行，第一行必须以“问题类型：”开头，角度至少写 4 行，不要复述题目要求。' : ''}`;
 }
 
 // 解析拆题结果：优先读逐行格式；AI 仍输出 JSON 时自动修复常见错误再读
 function parseSplit(text) {
   const raw = String(text || '');
-  const d = { core: '', intent: '', props: [], angles: [], keywords: [] };
+  const d = { type: '', core: '', intent: '', props: [], angles: [], keywords: [] };
   for (let line of raw.split('\n')) {
     line = line.trim().replace(/^[-*#>\d.、)\s]+/, '').replace(/\*\*/g, '').trim();
-    const m = line.match(/^(关键概念|真正想知道|提问者真正想知道|命题|角度|分析角度|检索词|关键词)\s*[A-Za-z0-9]*\s*[：:]\s*(.+)$/);
+    const m = line.match(/^(问题类型|关键概念|真正想知道|提问者真正想知道|命题|角度|分析角度|检索词|关键词)\s*[A-Za-z0-9]*\s*[：:]\s*(.+)$/);
     if (!m) continue;
     const v = m[2].trim();
-    if (m[1] === '关键概念') d.core = v;
+    if (m[1] === '问题类型') d.type = (v.match(/判断|梳理|比较|方案/) || [''])[0];
+    else if (m[1] === '关键概念') d.core = v;
     else if (/想知道/.test(m[1])) d.intent = v;
-    else if (m[1] === '命题') d.props.push(v);
+    else if (m[1] === '命题') { if (!/^无[。.]?$/.test(v)) d.props.push(v); }
     else if (/角度/.test(m[1])) d.angles.push(v.replace(/\s*[|｜]\s*/, '：'));
-    else d.keywords.push(v);
+    else if (!/^无[。.]?$/.test(v)) d.keywords.push(v);
   }
-  if (d.props.length && d.angles.length >= 2) return finishSplit(d);
+  if (splitOk(d)) return finishSplit(d);
 
   // 兜底：JSON 格式（自动修复中文引号、代码块、多余逗号）
   let j = null;
@@ -1080,9 +1111,12 @@ function parseSplit(text) {
     d.props = Array.isArray(j.propositions) ? j.propositions.map(String) : [];
     d.angles = (Array.isArray(j.angles) ? j.angles : []).map((a) => typeof a === 'string' ? a : `${a.title || ''}：${a.focus || ''}`);
     d.keywords = Array.isArray(j.keywords) ? j.keywords.map(String) : [];
-    if (d.props.length && d.angles.length >= 2) return finishSplit(d);
+    if (splitOk(d)) return finishSplit(d);
   }
-  const err = new Error('AI 的输出不符合拆题格式（命题或角度没找到）');
+  const echo = /最关键的概念是什么|关键点是什么|问题是关于什么/.test(raw);
+  const err = new Error(echo
+    ? '这个 AI 没看懂拆题要求，只是在复述题目（这是小模型的典型表现）。请把主控 AI 换成在线 API（ChatAnywhere / DeepSeek）再拆题'
+    : `AI 的输出不完整：找到 ${d.angles.length} 个角度、${d.props.length} 个命题（至少需要 3 个角度）`);
   err.raw = raw;
   throw err;
 }
@@ -1105,11 +1139,28 @@ function fixInnerQuotes(t) {
   return out;
 }
 
+function splitOk(d) {
+  if (d.angles.length < 3) return false;
+  if (d.type === '判断' || (!d.type && d.props.length)) return d.props.length > 0;
+  return true; // 梳理型 / 比较型 / 方案型：不需要命题
+}
+
 function finishSplit(d) {
   const props = d.props.map((x) => x.trim()).filter(Boolean).slice(0, 6);
   const angles = d.angles.map((x) => x.replace(/^：|：$/g, '').trim()).filter(Boolean).slice(0, 12);
   const keywords = d.keywords.map((x) => x.trim()).filter((x) => /[a-z]/i.test(x)).slice(0, 8);
-  return { core: d.core, intent: d.intent, props, angles, keywords };
+  return { type: d.type || (props.length ? '判断' : '梳理'), core: d.core, intent: d.intent, props, angles, keywords };
+}
+
+const isStrongCfg = (c) => c.type === 'api' || (c.type === 'webllm' && /(4B|7B|8B)/.test(c.model || ''));
+
+// 拆题按钮旁边提示：这次会用哪个 AI 拆题
+function splitWho() {
+  const c = hostEngineUI.get();
+  const sd = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused);
+  if (isStrongCfg(c)) return `将由主控 AI（${c.type === 'api' ? (c.apiModel || '在线 API') : c.model}）拆题`;
+  if (sd.length) return `将由强模型设备（${sd.map((d) => d.name).join('、')}）拆题`;
+  return '⚠ 现在没有强模型，无法拆题：请把底部“主控 AI”改成在线 API，或让用在线 API 的设备加入';
 }
 
 // 拆题：优先主控强模型，其次在线的强模型设备
@@ -1117,9 +1168,14 @@ async function splitQuestion(topic, st) {
   const hostCfg = hostEngineUI.get();
   const strongDevs = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused);
   const anyDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
-  const hostStrong = hostCfg.type === 'api' || (hostCfg.type === 'webllm' && /(4B|7B|8B)/.test(hostCfg.model || ''));
+  const hostStrong = isStrongCfg(hostCfg);
   let text, by;
-  if (hostStrong || (hostCfg.type !== 'none' && !strongDevs.length)) {
+  if (!hostStrong && !strongDevs.length) {
+    throw new Error(hostCfg.type === 'webllm'
+      ? `拆题需要强模型。现在主控 AI 是浏览器小模型（${hostCfg.model.replace(/-q4f16_1-MLC$/, '')}），在线设备里也没有强模型。请在页面底部“主控 AI”改成“在线 API”（ChatAnywhere 直连 / DeepSeek），或让一台用在线 API 的手机加入`
+      : '拆题需要强模型：请在页面底部“主控 AI”设置在线 API（ChatAnywhere 直连 / DeepSeek），或让一台用在线 API 的设备加入');
+  }
+  if (hostStrong) {
     st('主控 AI 正在拆题…');
     const eng = await getHostEngine((txt, p) => st(`加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
     text = await eng.chat(SPLIT_SYS, splitPrompt(topic), { temperature: 0.3, maxTokens: 1500 });
@@ -1129,12 +1185,12 @@ async function splitQuestion(topic, st) {
       const text2 = await eng.chat(SPLIT_SYS, splitPrompt(topic, true), { temperature: 0.1, maxTokens: 1500 });
       try { return { d: parseSplit(text2), by }; } catch (e2) { e2.raw = text2 || text; throw e2; }
     }
-  } else if (anyDevs.length) {
+  } else {
     if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
     const sid = 'sp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
     S.conn.send({ type: 'addJob', job: {
       title: '拆题：' + short(topic, 24), kind: 'ai', system: SPLIT_SYS, prompt: splitPrompt(topic),
-      temperature: 0.3, maxTokens: 1500, redundancy: 1, timeout: 600, tier: strongDevs.length ? 'strong' : 'any',
+      temperature: 0.3, maxTokens: 1500, redundancy: 1, timeout: 600, tier: 'strong',
       meta: { splitId: sid, bigctx: true, desc: '分析问题、生成命题和分析角度' },
     }, inputs: [''] });
     st(`已交给${strongDevs.length ? '强模型' : ''}设备拆题，请稍候…`);
@@ -1142,12 +1198,11 @@ async function splitQuestion(topic, st) {
     const g = ts[0].results.find((r) => r.ok);
     if (!g) throw new Error(ts[0].results[0] ? ts[0].results[0].err : '设备拆题失败');
     text = g.out; by = '设备 ' + g.name;
-  } else {
-    throw new Error('没有可用的 AI：请在页面底部“主控 AI”里设置引擎，或让一台设备加载 AI 引擎');
   }
   return { d: parseSplit(text), by }; // 设备拆题（失败时 parseSplit 会带上原始输出）
 }
 
+let lastSplit = null;
 async function doSplit() {
   const topic = $('#ai-topic').value.trim();
   if (!topic) return toast('请先填写问题');
@@ -1156,6 +1211,7 @@ async function doSplit() {
   btn.disabled = true;
   try {
     const { d, by } = await splitQuestion(topic, st);
+    lastSplit = { topic, type: d.type };
     $('#ai-props').value = d.props.join('\n');
     $('#ai-items').value = d.angles.join('\n');
     $('#ai-split').value = 'lines';
@@ -1163,7 +1219,8 @@ async function doSplit() {
     $('#split-result').innerHTML = `
       <div><b>关键概念：</b>${esc(d.core)}</div>
       <div><b>提问者真正想知道：</b>${esc(d.intent)}</div>
-      <div><b>要判断的命题：</b>${d.props.map((p, k) => `<span class="pill">${String.fromCharCode(65 + k)}</span> ${esc(p)}`).join('　')}</div>
+      <div><b>问题类型：</b>${esc(d.type)}型${d.props.length ? '' : '（不需要判断对错，直接按角度分析整理）'}</div>
+      ${d.props.length ? `<div><b>要判断的命题：</b>${d.props.map((p, k) => `<span class="pill">${String.fromCharCode(65 + k)}</span> ${esc(p)}`).join('　')}</div>` : ''}
       <div><b>分析角度：</b>${d.angles.length} 个，已填入下面的“拆分项”</div>
       ${d.keywords.length ? `<div class="kw-row"><b>文献检索词：</b>${d.keywords.map((k) => `<span class="pill">${esc(k)}</span>`).join(' ')}
         <button type="button" class="sm" id="btn-collect">📚 先派设备检索文献（手机也能做）</button></div>` : ''}
@@ -1275,6 +1332,7 @@ $('#form-ai').onsubmit = (e) => {
     timeout: +$('#ai-timeout').value || 600,
     meta: {
       topic, props, summaryPrompt: $('#ai-sumprompt').value,
+      qtype: props.length ? '判断' : (lastSplit && lastSplit.topic === topic ? lastSplit.type : ''),
       desc: `${$('#ai-tpl').selectedOptions[0].text.replace(/^★\s*/, '')} · ${inputs.length} 项${props.length ? ' · ' + props.length + ' 个命题' : ''}${topic ? ' · 问题：' + topic.replace(/\s+/g, ' ').slice(0, 80) : ''}`,
     },
   }, inputs);
@@ -1316,12 +1374,12 @@ function buildSmartJob(topic, d, ref, extraMeta = {}) {
   const t = AI_TEMPLATES.find((x) => x.id === 'smart');
   let prompt = t.prompt.split('{{topic}}').join(topic);
   if (ref) prompt += '\n\n【参考资料（请优先依据这些资料，引用时注明标题或 PMID）】\n' + (ref.length > 15000 ? ref.slice(0, 15000) + '\n…' : ref);
-  prompt += verdictBlock(d.props);
+  if (d.props.length) prompt += verdictBlock(d.props);
   return {
-    title: '智能检验：' + short(topic, 24), kind: 'ai', system: t.system, prompt,
+    title: (d.props.length ? '智能检验：' : '智能分析：') + short(topic, 24), kind: 'ai', system: t.system, prompt,
     qc: { props: d.props.length, angle: true }, tier: 'strong',
     temperature: 0.5, maxTokens: t.maxTokens || 1000, redundancy: 1, timeout: 900,
-    meta: { topic, props: d.props, summaryPrompt: t.summaryPrompt, desc: `一键全流程 · ${d.angles.length} 个角度 · ${d.props.length} 个命题${ref ? ' · 附文献资料' : ''} · 问题：${short(topic, 60)}`, ...extraMeta },
+    meta: { topic, qtype: d.type, props: d.props, summaryPrompt: d.props.length ? t.summaryPrompt : '下面是多台设备从不同角度对同一问题的分析。请整合成一份完整、准确、条理清楚的回答：先直接回答提问者的问题，再按角度归纳要点，指出各角度之间矛盾或需要核实的地方。', desc: `一键全流程 · ${d.type}型 · ${d.angles.length} 个角度${d.props.length ? ' · ' + d.props.length + ' 个命题' : ''}${ref ? ' · 附文献资料' : ''} · 问题：${short(topic, 60)}`, ...extraMeta },
   };
 }
 
@@ -1448,7 +1506,8 @@ $('#asks').addEventListener('click', (e) => {
 });
 
 // ───────── 主控 AI ─────────
-const hostEngineUI = mountEngineConfig($('#host-engine'), { storeKey: 'qs.hostEngine', title: '汇总用的 AI' });
+const hostEngineUI = mountEngineConfig($('#host-engine'), { storeKey: 'qs.hostEngine', title: '主控用的 AI' });
+hostEngineUI.onChange(() => { hostEngine = null; renderAiHints(); });
 
 // ───────── 启动 ─────────
 const qp = new URLSearchParams(location.search);

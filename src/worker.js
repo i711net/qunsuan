@@ -350,6 +350,18 @@ export class Room extends DurableObject {
         if (!job.paused) this.dispatch();
         break;
       }
+      case 'retarget': {
+        // 把已发布的任务改派给指定设备（空数组 = 恢复自动分配）
+        const job = this.jobs.get(m.jobId);
+        if (!job) return;
+        job.targets = Array.isArray(m.targets) ? m.targets.map(String).slice(0, 30) : [];
+        await this.ctx.storage.put('j:' + job.id, job);
+        // 正在别的设备上跑的份不打断；还没开始的份按新规则派发
+        this.toHosts({ type: 'job', job });
+        this.lastPending = '';
+        this.dispatch();
+        break;
+      }
       case 'retryFailed': {
         const job = this.jobs.get(m.jobId);
         if (!job) return;
@@ -566,7 +578,7 @@ export class Room extends DurableObject {
     const j = this.jobs.get(t.jobId);
     return {
       id: t.id, jobId: t.jobId, i: t.i, kind: j.kind, input: t.input,
-      title: j.title, no: j.no || 0, total: j.total,
+      title: j.title, no: j.no || 0, total: j.total, assigned: !!(j.targets && j.targets.length),
       code: j.code, system: j.system, prompt: j.prompt,
       timeout: j.timeout, temperature: j.temperature, maxTokens: j.maxTokens,
     };

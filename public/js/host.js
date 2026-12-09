@@ -311,7 +311,7 @@ function renderJobs() {
     let warn = '';
     if (!finished && !j.paused && capable === 0 && j.targets && j.targets.length) warn = '指派的设备不在线或没有相应能力，任务在等待';
     else if (!finished && !j.paused && capable === 0) warn = j.kind === 'ai'
-      ? (j.tier === 'strong' && capAi ? '这个任务要求强模型，但在线设备都只有小模型。请让一台设备用在线 API，或把任务能力要求改成“任意设备”后重新发布' : '没有可运行 AI 的设备（节点需要先加载 AI 引擎）')
+      ? (j.tier === 'strong' && capAi ? '这个任务要求强模型，但在线设备都只有小模型。办法：① 让一台设备改用在线 API；② 在“在线设备”里勾选手机的「指派」，再点本卡的「📌 改派给勾选的设备」（小模型的结果可能过不了质检）' : '没有可运行 AI 的设备（节点需要先加载 AI 引擎）')
       : '没有在线设备';
     else if (!finished && j.redundancy > capable) warn = `每份要 ${j.redundancy} 台设备，但只有 ${capable} 台能做，部分任务会一直等待`;
     return `
@@ -344,6 +344,8 @@ function renderJobs() {
         ${j.meta && (j.meta.summaryOf || j.meta.reportOf) ? '' : `<button class="sm ${store.get('qs.report.' + j.id) ? 'primary' : ''}" data-act="report" data-id="${j.id}">📑 分析报告${REP[j.id] && REP[j.id].running ? '（生成中）' : store.get('qs.report.' + j.id) ? '（已生成）' : ''}</button>`}
         <button class="sm ghost" data-act="pause" data-id="${j.id}">${j.paused ? '继续' : '暂停'}</button>
         ${st.fail ? `<button class="sm ghost" data-act="retry" data-id="${j.id}">重试出错的</button>` : ''}
+        ${!finished && S.targets.size ? `<button class="sm primary" data-act="retarget" data-id="${j.id}">📌 改派给勾选的设备</button>` : ''}
+        ${!finished && j.targets && j.targets.length ? `<button class="sm ghost" data-act="untarget" data-id="${j.id}">恢复自动分配</button>` : ''}
         <button class="sm ghost" data-act="md" data-id="${j.id}">导出 Markdown</button>
         <button class="sm ghost" data-act="json" data-id="${j.id}">导出 JSON</button>
         <button class="sm ghost danger" data-act="del" data-id="${j.id}">删除</button>
@@ -363,6 +365,23 @@ $('#jobs').addEventListener('click', (e) => {
     case 'report': openReport(job); break;
     case 'pause': S.conn.send({ type: 'pauseJob', jobId: job.id, paused: !job.paused }); break;
     case 'retry': S.conn.send({ type: 'retryFailed', jobId: job.id }); break;
+    case 'retarget': {
+      const ds = S.devices.filter((d) => S.targets.has(d.id));
+      const able = ds.filter((d) => d.caps[job.kind] && !d.paused);
+      if (!able.length) {
+        const why = job.kind === 'ai'
+          ? `勾选的设备（${ds.map((d) => d.name).join('、')}）没有加载 AI 引擎，做不了 AI 任务。请在手机“本机能力”里加载 AI 引擎，或给它派程序检验 / 文献检索任务。`
+          : `勾选的设备（${ds.map((d) => d.name).join('、')}）没有开启“允许运行检验程序”或已暂停。`;
+        toast(why, 7000);
+        break;
+      }
+      S.conn.send({ type: 'retarget', jobId: job.id, targets: [...S.targets] });
+      toast(`已把 ${jobName(job)} 改派给：${able.map((d) => d.name).join('、')}${able.length < ds.length ? '（其余勾选的设备能力不够，不会接）' : ''}`, 5000);
+      S.targets.clear();
+      render();
+      break;
+    }
+    case 'untarget': S.conn.send({ type: 'retarget', jobId: job.id, targets: [] }); toast('已恢复自动分配'); break;
     case 'md': download(fileName(job, '.md'), toMarkdown(job), 'text/markdown'); break;
     case 'json': download(fileName(job, '.json'), JSON.stringify({ job, tasks: tasksOf(job.id) }, null, 2), 'application/json'); break;
     case 'del': if (confirm(`删除任务“${jobName(job)}”及其全部结果？`)) S.conn.send({ type: 'deleteJob', jobId: job.id }); break;

@@ -72,7 +72,7 @@ function refreshBanner() {
   if (paused) return setBanner('warn', `⏸ 已暂停接任务<br><small>${can}</small>`);
   if (running.size) {
     const r = [...running.values()][0].task;
-    return setBanner('busy', `⚙ 正在处理 ${running.size} 个任务${queue.length ? '，排队 ' + queue.length : ''}<br><small>#${r.no} ${esc(r.title || '')}</small>`);
+    return setBanner('busy', `⚙ 正在处理 ${running.size} 个任务${queue.length ? '，排队 ' + queue.length : ''}<br><small>#${r.no} ${esc(r.title || '')}${r.assigned ? '（主控指派给本机）' : ''}</small>`);
   }
   if (pending.ai > 0 && aiReady && !engine.isStrong && pending.aiStrong >= pending.ai) {
     return setBanner('ready', `✅ 已就绪。房间里的 ${pending.ai} 项 AI 分析要求强模型，本机是小模型不接；程序检验、文献检索、资料整理照常可接，主控也可以直接指派任务给本机<br><small>${can}</small><br><small>想接深度分析：在“本机能力”里改用在线 API（DeepSeek / ChatAnywhere），手机也会变成强模型</small>`);

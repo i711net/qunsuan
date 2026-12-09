@@ -117,6 +117,11 @@ async function proxy(request) {
   }
 }
 
+function askForHost(a) {
+  const { reportMd, ...rest } = a;
+  return { ...rest, hasReport: !!reportMd, reportLen: reportMd ? reportMd.length : 0 };
+}
+
 // ───────────────────────── 质检 ─────────────────────────
 function isGood(r) { return r.ok && (!r.qc || r.qc.pass); }
 
@@ -176,6 +181,7 @@ export class Room extends DurableObject {
     this.meta = null;
     this.jobs = new Map();
     this.tasks = new Map();
+    this.asks = new Map(); // 手机向主控的提问
     this.dirty = new Set();
     this.devDirty = false;
     this.needAlarm = false;
@@ -190,6 +196,7 @@ export class Room extends DurableObject {
       if (k === 'meta') this.meta = v;
       else if (k.startsWith('j:')) this.jobs.set(v.id, v);
       else if (k.startsWith('t:')) this.tasks.set(v.id, v);
+      else if (k.startsWith('a:')) this.asks.set(v.id, v);
     }
     this.loaded = true;
   }
@@ -350,6 +357,39 @@ export class Room extends DurableObject {
         if (!job.paused) this.dispatch();
         break;
       }
+      case 'askClaim': {
+        // 多个主控页同时打开时，只让一个处理
+        const a = this.asks.get(m.askId);
+        if (!a || a.done) { this.send(ws, { type: 'askClaimed', askId: m.askId, ok: false }); break; }
+        const hostIds = this.ctx.getWebSockets('host').filter((w) => w.readyState === 1).map((w) => (w.deserializeAttachment() || {}).id);
+        const ok = !a.claimedBy || a.claimedBy === att.id || !hostIds.includes(a.claimedBy);
+        if (ok) { a.claimedBy = att.id; a.status = '主控已接手，准备开始…'; await this.saveAsk(a); }
+        this.send(ws, { type: 'askClaimed', askId: a.id, ok });
+        break;
+      }
+      case 'askUpdate': {
+        const a = this.asks.get(m.askId);
+        if (!a) break;
+        a.status = String(m.status || '').slice(0, 300);
+        if (m.done) {
+          a.done = true;
+          a.ok = !m.error;
+          a.error = m.error ? String(m.error).slice(0, 800) : '';
+          a.reportMd = m.report ? String(m.report).slice(0, 400000) : '';
+          a.title = String(m.title || '').slice(0, 120);
+          a.finished = Date.now();
+        }
+        await this.saveAsk(a);
+        break;
+      }
+      case 'askDelete': {
+        const a = this.asks.get(m.askId);
+        if (!a) break;
+        this.asks.delete(a.id);
+        await this.ctx.storage.delete('a:' + a.id);
+        this.toHosts({ type: 'askDeleted', askId: a.id });
+        break;
+      }
       case 'retarget': {
         // 把已发布的任务改派给指定设备（空数组 = 恢复自动分配）
         const job = this.jobs.get(m.jobId);
@@ -435,8 +475,34 @@ export class Room extends DurableObject {
         }
         if (cancel.length) ws.send(JSON.stringify({ type: 'cancel', ids: cancel }));
         this.pushPending(true, ws);
+        att.owner = String(m.owner || '').slice(0, 40);
+        ws.serializeAttachment(att);
+        if (att.owner) this.send(ws, { type: 'asks', list: [...this.asks.values()].filter((a) => a.owner === att.owner) });
         this.devDirty = true;
         this.dispatch();
+        break;
+      }
+      case 'ask': {
+        const q = String(m.question || '').trim().slice(0, 3000);
+        if (!q) break;
+        const a = {
+          id: 'q' + Date.now().toString(36) + rand(3).toLowerCase(),
+          owner: String(m.owner || att.id).slice(0, 40), nodeId: att.id, name: att.name || '手机',
+          question: q, collect: !!m.collect, wantReport: m.report !== false,
+          status: '', done: false, created: Date.now(),
+        };
+        const hosts = this.ctx.getWebSockets('host').filter((w) => w.readyState === 1).length;
+        a.status = hosts ? '已发给主控，排队中…' : '主控页现在没有打开，打开后会自动处理';
+        this.asks.set(a.id, a);
+        await this.saveAsk(a);
+        break;
+      }
+      case 'askDelete': {
+        const a = this.asks.get(m.askId);
+        if (!a || a.owner !== String(m.owner || '')) break;
+        this.asks.delete(a.id);
+        await this.ctx.storage.delete('a:' + a.id);
+        this.toHosts({ type: 'askDeleted', askId: a.id });
         break;
       }
       case 'credit': {
@@ -620,6 +686,14 @@ export class Room extends DurableObject {
     const list = [...this.tasks.values()];
     for (let i = 0; i < list.length; i += 300) this.send(ws, { type: 'tasks', list: list.slice(i, i + 300) });
     this.send(ws, { type: 'devices', list: this.deviceList() });
+    this.send(ws, { type: 'asks', list: [...this.asks.values()].map(askForHost) });
+  }
+
+  // 保存提问并通知：主控收到不含报告全文的版本；提问的手机收到完整版本
+  async saveAsk(a) {
+    await this.ctx.storage.put('a:' + a.id, a);
+    this.toHosts({ type: 'ask', ask: askForHost(a) });
+    for (const s of this.openNodes(false)) if (s.att.owner === a.owner || s.att.id === a.nodeId) this.send(s.ws, { type: 'ask', ask: a });
   }
 
   // 告诉所有节点：房间里还有多少任务在等（节点据此提示“需要加载 AI 引擎”等）

@@ -77,6 +77,14 @@
       <iframe id="local-frame" class="local-frame" allow="screen-wake-lock; local-network-access"></iframe>
     </section>
 
+    <!-- 手机提问 -->
+    <section class="card">
+      <h2>📱 手机提问 <span id="ask-count" class="pill">0</span>
+        <label class="chk" style="margin:0 0 0 auto;font-size:13px;font-weight:400"><input type="checkbox" id="auto-ask" checked> 自动用主控 AI 处理</label></h2>
+      <p class="hint" style="margin:-6px 0 8px">手机没有模型也能在节点页“向主控提问”。主控会自动跑一键全流程（拆题 → 检索文献 → 多角度分析 → 总结报告），报告自动发回提问的手机。</p>
+      <div id="asks"><p class="muted small">还没有手机提问</p></div>
+    </section>
+
     <!-- 新建任务 -->
     <section class="card">
       <h2>发布任务</h2>
@@ -132,6 +140,12 @@
           <div class="row" style="align-items:center">
             <button type="button" id="btn-split" class="primary">🧠 第一步：AI 拆题</button>
             <span class="small muted">先由强模型分析提问者真正想问什么，生成要判断的命题和针对性的分析角度。你可以修改后再发布。</span>
+          </div>
+          <div class="row" style="align-items:center;margin-top:8px">
+            <button type="button" id="btn-pipeline">🚀 一键全流程</button>
+            <label class="chk" style="margin:0"><input type="checkbox" id="pl-collect" checked> 先让设备检索文献</label>
+            <label class="chk" style="margin:0"><input type="checkbox" id="pl-report" checked> 生成完整报告</label>
+            <span class="small muted">自动完成：拆题 → 检索文献 → 多角度分析（强模型并行）→ 总结报告。没有强模型设备时自动用主控 AI。</span>
           </div>
           <div id="split-status" class="rep-status"></div>
           <div id="split-result" class="split-result hidden"></div>

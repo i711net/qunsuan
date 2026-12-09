@@ -28,6 +28,29 @@
     </div>
   </section>
 
+  <section class="card" id="ask-card">
+    <h2>🙋 向主控提问</h2>
+    <p class="hint" style="margin:-6px 0 8px">本机没有模型也能用：借用主控的 AI 来分析。</p>
+    <textarea id="ask-q" rows="3" placeholder="例如：长期抽烟与肺癌的必然性有没有关系"></textarea>
+    <div class="row" style="align-items:center;margin-top:8px">
+      <label class="chk" style="margin:0"><input type="checkbox" id="ask-collect" checked> 先检索文献</label>
+      <label class="chk" style="margin:0"><input type="checkbox" id="ask-report" checked> 生成完整报告</label>
+      <button id="btn-ask" class="primary" style="margin:0 0 0 auto">提交给主控</button>
+    </div>
+    <p class="hint">主控会自动拆题、让各设备检索文献、用强模型从多个角度分析，最后写出总结报告发回这里。主控页需要打开着。</p>
+    <div id="my-asks"></div>
+  </section>
+
+  <section class="card hidden" id="report-card">
+    <h2><span id="rep-title">报告</span><button id="rep-close" class="sm ghost" style="margin-left:auto">收起</button></h2>
+    <div class="btns" style="margin-top:0">
+      <button class="sm" id="rep-md">下载 Markdown</button>
+      <button class="sm" id="rep-doc">下载 Word</button>
+      <button class="sm" id="rep-print">打印 / 存 PDF</button>
+    </div>
+    <article id="rep-body" class="report"></article>
+  </section>
+
   <section class="card">
     <h2>正在处理</h2>
     <div id="current" class="current"><p class="muted small">暂无</p></div>

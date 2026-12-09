@@ -98,36 +98,91 @@ function check(input) {
     mode: 'lines',
     lines: 'smoking lung cancer absolute risk\nlifelong smokers lung cancer cumulative incidence\nnever smokers lung cancer risk factors\nsmoking lung cancer genetic susceptibility',
     timeout: 60,
-    code: `// 输入：一行英文检索词。到 Europe PMC（收录 PubMed）检索最相关的几篇论文，带回标题、期刊、年份、摘要
+    code: `// 输入：一行英文检索词。到 Europe PMC（收录 PubMed / PMC）检索两轮：一般文献 + 综述/荟萃分析
+// 每篇带回：作者、期刊、年卷期页、DOI/PMID/PMCID 链接、文献类型与证据等级、被引次数、MeSH 主题词、完整摘要
 async function check(input) {
   const q = String(input).trim();
-  const api = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core&pageSize=5&query=' + encodeURIComponent(q);
-  const r = await fetch(ORIGIN + '/api/fetch?url=' + encodeURIComponent(api));
-  if (!r.ok) throw new Error('检索失败（' + r.status + '）');
-  const d = await r.json();
-  const list = ((d.resultList && d.resultList.result) || []).map(function (x) {
+  const base = 'https://www.ebi.ac.uk/europepmc/webservices/rest/search?format=json&resultType=core';
+  async function search(query, size) {
+    const api = base + '&pageSize=' + size + '&query=' + encodeURIComponent(query);
+    const r = await fetch(ORIGIN + '/api/fetch?url=' + encodeURIComponent(api));
+    if (!r.ok) throw new Error('检索失败（' + r.status + '）');
+    const d = await r.json();
+    return { total: d.hitCount || 0, list: (d.resultList && d.resultList.result) || [] };
+  }
+  function level(types, title) {
+    const t = (types.join(' ') + ' ' + (title || '')).toLowerCase();
+    if (t.includes('meta-analysis')) return '荟萃分析（证据等级：高）';
+    if (t.includes('systematic review')) return '系统综述（证据等级：高）';
+    if (t.includes('randomized controlled trial')) return '随机对照试验（证据等级：较高）';
+    if (t.includes('cohort') || t.includes('prospective')) return '队列研究（证据等级：中）';
+    if (t.includes('case-control') || t.includes('case control')) return '病例对照研究（证据等级：中）';
+    if (t.includes('clinical trial')) return '临床试验（证据等级：中）';
+    if (t.includes('guideline')) return '指南 / 共识';
+    if (t.includes('review')) return '综述（证据等级：参考）';
+    if (t.includes('case report')) return '病例报告（证据等级：低）';
+    return '研究论文';
+  }
+  function pick(x) {
+    const ji = x.journalInfo || {};
+    const journal = (ji.journal && (ji.journal.title || ji.journal.medlineAbbreviation)) || x.journalTitle || '';
+    const types = (x.pubTypeList && x.pubTypeList.pubType) || [];
+    const authors = x.authorString || '';
+    const short = authors.split(',').length > 3 ? authors.split(',').slice(0, 3).join(',') + ', et al.' : authors;
+    const vol = ji.volume ? ';' + ji.volume + (ji.issue ? '(' + ji.issue + ')' : '') : '';
+    const pages = x.pageInfo ? ':' + x.pageInfo : '';
+    const links = [];
+    if (x.pmid) links.push('https://pubmed.ncbi.nlm.nih.gov/' + x.pmid + '/');
+    if (x.doi) links.push('https://doi.org/' + x.doi);
+    if (x.pmcid) links.push('https://www.ncbi.nlm.nih.gov/pmc/articles/' + x.pmcid + '/');
+    if (!links.length && x.id) links.push('https://europepmc.org/article/' + (x.source || 'MED') + '/' + x.id);
+    const affs = ((x.authorList && x.authorList.author) || []).map(function (a) { return a.affiliation || (a.authorAffiliationDetailsList && a.authorAffiliationDetailsList.authorAffiliation && a.authorAffiliationDetailsList.authorAffiliation[0] && a.authorAffiliationDetailsList.authorAffiliation[0].affiliation); }).filter(Boolean);
     return {
-      title: x.title,
-      year: x.pubYear,
-      journal: x.journalTitle || (x.journalInfo && x.journalInfo.journal && x.journalInfo.journal.title) || '',
-      pmid: x.pmid || '',
-      doi: x.doi || '',
+      title: String(x.title || '').replace(/<[^>]+>/g, ''),
+      authors: authors,
+      journal: journal,
+      year: x.pubYear || '',
+      volume: ji.volume || '', issue: ji.issue || '', pages: x.pageInfo || '',
+      pmid: x.pmid || '', pmcid: x.pmcid || '', doi: x.doi || '',
+      citation: short + ' ' + String(x.title || '').replace(/<[^>]+>/g, '') + ' ' + journal + '. ' + (x.pubYear || '') + vol + pages + '.' + (x.doi ? ' doi:' + x.doi : '') + (x.pmid ? ' PMID: ' + x.pmid : ''),
+      types: types,
+      level: level(types, x.title),
       cited: x.citedByCount || 0,
-      abstract: String(x.abstractText || '').replace(/<[^>]+>/g, '').slice(0, 1500),
+      openAccess: x.isOpenAccess === 'Y',
+      language: x.language || '',
+      affiliation: affs[0] || '',
+      mesh: ((x.meshHeadingList && x.meshHeadingList.meshHeading) || []).map(function (m) { return m.descriptorName; }).slice(0, 10),
+      keywords: ((x.keywordList && x.keywordList.keyword) || []).slice(0, 10),
+      links: links,
+      abstract: String(x.abstractText || '').replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 5000),
+      database: 'Europe PMC（' + (x.source || 'MED') + '）',
     };
-  });
-  return { pass: list.length > 0, query: q, total: d.hitCount || 0, papers: list };
+  }
+  const a = await search(q, 8);
+  let b = { total: 0, list: [] };
+  try { b = await search('(' + q + ') AND (PUB_TYPE:"review" OR PUB_TYPE:"meta-analysis" OR PUB_TYPE:"systematic-review")', 5); } catch (e) {}
+  const seen = {};
+  const papers = [];
+  for (const x of b.list.concat(a.list)) {
+    const k = x.pmid || x.doi || x.id || x.title;
+    if (seen[k]) continue;
+    seen[k] = 1;
+    papers.push(pick(x));
+  }
+  return { pass: papers.length > 0, query: q, total: a.total, reviewTotal: b.total, searchedAt: new Date().toISOString().slice(0, 10), papers: papers };
 }`,
     summarize: `function summarize(outputs) {
   const seen = {};
   const lines = [];
+  let n = 0;
   for (const o of outputs) for (const p of (o.papers || [])) {
     const k = p.pmid || p.doi || p.title;
     if (seen[k]) continue;
     seen[k] = 1;
-    lines.push('- ' + p.title + '（' + p.journal + '，' + p.year + (p.pmid ? '，PMID ' + p.pmid : '') + '）');
+    n++;
+    lines.push(n + '. ' + (p.citation || p.title) + '\\n   类型：' + (p.level || '') + '｜被引 ' + (p.cited || 0) + ' 次' + (p.openAccess ? '｜可免费阅读全文' : '') + '\\n   链接：' + (p.links || []).join('  '));
   }
-  return '共检索 ' + outputs.length + ' 组关键词，找到 ' + lines.length + ' 篇不重复的论文：\n' + lines.join('\n');
+  return '共检索 ' + outputs.length + ' 组关键词，得到 ' + n + ' 篇不重复的文献（含综述 / 荟萃分析优先检索）：\\n\\n' + lines.join('\\n\\n');
 }`,
   },
   {

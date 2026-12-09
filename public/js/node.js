@@ -1,28 +1,35 @@
 // 群算台 · 节点页（手机 / 电脑通用）
-import { $, esc, store, toast, guessDevice, fmtMs, short, Conn, CLOSE_REASON } from './common.js';
+import { $, esc, store, toast, guessDevice, fmtMs, short, Conn, CLOSE_REASON, download } from './common.js';
 import { Engine, mountEngineConfig } from './engine.js';
+import { mdToHtml, reportHtmlDoc } from './report.js';
 
 const dev = guessDevice();
 const qp = new URLSearchParams(location.search);
 const EMBED = qp.get('embed') === '1';
 if (EMBED) document.body.classList.add('embed');
+// 嵌在主控页里的“本机算力”：配置单独保存，AI 引擎直接用主控 AI 的设置
+const CFG_KEY = EMBED ? 'qs.nodeEmbed' : 'qs.node';
 
 // 每个标签页一个节点 ID（刷新不变；同一台电脑开两个标签页就是两个节点）
+// 本设备的长期 ID：用来找回自己提过的问题（换标签页也能找回）
+let owner = store.get('qs.owner');
+if (!owner) { owner = 'o' + Math.random().toString(36).slice(2, 12); store.set('qs.owner', owner); }
+
 let nid = sessionStorage.getItem('qs.nid');
 if (!nid) { nid = 'n' + Math.random().toString(36).slice(2, 10); sessionStorage.setItem('qs.nid', nid); }
 
-const cfg = store.get('qs.node', {});
+const cfg = store.get(CFG_KEY, {});
 $('#room').value = (qp.get('room') || cfg.room || '').toUpperCase();
 $('#name').value = EMBED ? (cfg.hostName || '主控电脑') : (cfg.name || dev.label + '-' + Math.floor(Math.random() * 90 + 10));
 const cores = navigator.hardwareConcurrency || 2;
 $('#js-conc').value = cfg.jsConc || Math.max(1, Math.min(dev.dev === 'pc' ? 8 : 4, cores - 1));
-$('#ai-conc').value = cfg.aiConc || 1;
+$('#ai-conc').value = cfg.aiConc || (EMBED ? 3 : 1);
 $('#allow-js').checked = cfg.allowJs !== false;
 $('#wake').checked = !!cfg.wake;
 
 function saveCfg() {
-  const old = store.get('qs.node', {});
-  store.set('qs.node', {
+  const old = store.get(CFG_KEY, {});
+  store.set(CFG_KEY, {
     ...old,
     room: $('#room').value.trim().toUpperCase(),
     [EMBED ? 'hostName' : 'name']: $('#name').value.trim(),
@@ -135,6 +142,7 @@ function sendHello() {
     caps: { js: $('#allow-js').checked, ai: !!(engine && engine.ready), big: !!(engine && engine.ready && engine.type === 'api'), strong: !!(engine && engine.ready && engine.isStrong) },
     credit: { js: free('js'), ai: free('ai') },
     running: [...running.keys(), ...queue.map((t) => t.id)],
+    owner,
   });
 }
 
@@ -180,6 +188,17 @@ function onMsg(m) {
   if (m.type === 'task') onTask(m.task);
   else if (m.type === 'cancel') onCancel(m.ids || []);
   else if (m.type === 'error') log('服务端：' + m.message, 'bad');
+  else if (m.type === 'asks') { myAsks.clear(); for (const a of m.list) myAsks.set(a.id, a); renderAsks(); }
+  else if (m.type === 'ask') {
+    const old = myAsks.get(m.ask.id);
+    myAsks.set(m.ask.id, m.ask);
+    if (m.ask.done && !(old && old.done)) {
+      toast(m.ask.ok ? '主控已完成你的提问，报告已发回' : '提问处理失败：' + m.ask.error, 6000);
+      log(m.ask.ok ? '收到主控的报告：' + short(m.ask.question, 30) : '提问失败：' + m.ask.error, m.ask.ok ? 'ok' : 'bad');
+      if (m.ask.ok) showReport(m.ask);
+    }
+    renderAsks();
+  }
   else if (m.type === 'qcFail') {
     log(`质检不合格，已改派给其他设备：${(m.reasons || []).join('；')}`, 'warn');
   }
@@ -246,7 +265,8 @@ async function start(task) {
     if (res.ok) {
       stats.done++;
       const flag = res.output && res.output.pass === false ? '（不通过）' : '';
-      log(`✓ 任务#${task.no} 第${task.i + 1}份 ${fmtMs(ms)} ${flag} ${short(res.output, 60)}`, flag ? 'warn' : 'ok');
+      const brief = res.output && Array.isArray(res.output.papers) ? `检索“${res.output.query}”带回 ${res.output.papers.length} 篇文献` : null;
+      log(`✓ 任务#${task.no} 第${task.i + 1}份 ${fmtMs(ms)} ${flag} ${brief || short(res.output, 60)}`, flag ? 'warn' : 'ok');
     } else {
       stats.fail++;
       log(`✗ 任务#${task.no} 第${task.i + 1}份 ${res.error}`, 'bad');
@@ -342,7 +362,7 @@ document.addEventListener('visibilitychange', () => {
 ['#js-conc', '#ai-conc', '#allow-js', '#name'].forEach((s) => $(s).addEventListener('change', () => { saveCfg(); sendHello(); }));
 
 // ───────── AI 引擎 ─────────
-const engineUI = mountEngineConfig($('#engine'), { storeKey: 'qs.nodeEngine', title: 'AI 引擎' });
+const engineUI = mountEngineConfig($('#engine'), { storeKey: EMBED ? 'qs.hostEngine' : 'qs.nodeEngine', title: EMBED ? 'AI 引擎（与主控 AI 设置相同）' : 'AI 引擎' });
 
 function engineState() {
   refreshBanner();
@@ -412,3 +432,60 @@ if (!navigator.gpu) log('提示：本浏览器不支持 WebGPU，不能用“浏
     await loadEngine();
   } else if (ec.type === 'none') log('提示：只会接程序检验任务。要接 AI 任务，请在“本机能力”里选择 AI 引擎并加载');
 })();
+
+
+// ───────── 向主控提问（借用主控的 AI） ─────────
+const myAsks = new Map();
+let shownAsk = null;
+
+$('#btn-ask').onclick = () => {
+  const q = $('#ask-q').value.trim();
+  if (!q) return toast('请先写问题');
+  if (!conn || !conn.open) return toast('请先加入房间');
+  conn.send({ type: 'ask', question: q, collect: $('#ask-collect').checked, report: $('#ask-report').checked, owner });
+  $('#ask-q').value = '';
+  toast('已提交给主控');
+};
+
+function renderAsks() {
+  const list = [...myAsks.values()].sort((a, b) => b.created - a.created);
+  $('#my-asks').innerHTML = list.map((a) => `
+    <div class="ask-item ${a.done ? (a.ok ? 'ok' : 'bad') : ''}">
+      <div class="ask-q">${esc(a.question)}</div>
+      <div class="small ${a.done ? (a.ok ? 'ok' : 'bad') : 'muted'}">${a.done ? '' : '⏳ '}${esc(a.status || '')}</div>
+      <div class="btns" style="margin-top:4px">
+        ${a.done && a.ok && a.reportMd ? `<button class="sm primary" data-show="${a.id}">查看报告</button>` : ''}
+        <button class="sm ghost" data-del="${a.id}">删除</button>
+      </div>
+    </div>`).join('');
+  refreshBanner();
+}
+
+$('#my-asks').addEventListener('click', (e) => {
+  const sh = e.target.closest('[data-show]');
+  const del = e.target.closest('[data-del]');
+  if (sh) showReport(myAsks.get(sh.dataset.show));
+  if (del && confirm('删除这条提问和报告？')) { conn && conn.send({ type: 'askDelete', askId: del.dataset.del, owner }); myAsks.delete(del.dataset.del); renderAsks(); }
+});
+
+function showReport(a) {
+  if (!a || !a.reportMd) return;
+  shownAsk = a;
+  $('#rep-title').textContent = a.title || '报告';
+  $('#rep-body').innerHTML = mdToHtml(a.reportMd);
+  $('#report-card').classList.remove('hidden');
+  $('#report-card').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+const fileBase = () => ('报告-' + (shownAsk.title || shownAsk.question)).replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 50);
+$('#rep-close').onclick = () => $('#report-card').classList.add('hidden');
+$('#rep-md').onclick = () => shownAsk && download(fileBase() + '.md', shownAsk.reportMd, 'text/markdown');
+$('#rep-doc').onclick = () => shownAsk && download(fileBase() + '.doc', reportHtmlDoc(shownAsk.title || '报告', shownAsk.reportMd), 'application/msword');
+$('#rep-print').onclick = () => {
+  if (!shownAsk) return;
+  const w = window.open('', '_blank');
+  if (!w) return toast('浏览器拦截了弹出窗口');
+  w.document.write(reportHtmlDoc(shownAsk.title || '报告', shownAsk.reportMd));
+  w.document.close();
+  setTimeout(() => w.print(), 400);
+};
+if (EMBED) $('#ask-card').classList.add('hidden');

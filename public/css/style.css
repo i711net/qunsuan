@@ -208,3 +208,8 @@ details.res.lowq pre { opacity: .7; }
 .device.picked { border-color: #f59e0b; background: #fffbeb; }
 .dev-can { font-size: 12px; color: var(--muted); margin-top: 2px; }
 .kw-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 4px; }
+.ask-item { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; }
+.ask-item.ok { border-color: #bbf7d0; }
+.ask-item.bad { border-color: #fecaca; }
+.ask-item button { margin: 6px 0 0; }
+.ask-q { margin: 4px 0; font-size: 14.5px; }

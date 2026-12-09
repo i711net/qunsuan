@@ -6,6 +6,7 @@ import { REPORT_SECTIONS, SUMMARY_SECTION, REPORT_SYSTEM_SUFFIX, sectionPrompt, 
 
 const S = {
   targets: new Set(), // 主控指派的设备 id
+  asks: new Map(), // 手机提问
   code: null, key: null, conn: null,
   jobs: new Map(), tasks: new Map(), devices: [],
   modal: null, // {kind:'results'|'summary', jobId, filter}
@@ -154,6 +155,10 @@ function onMsg(m) {
       if (S.modal && S.modal.jobId === m.jobId) closeModal();
       break;
     case 'devices': S.devices = m.list; break;
+    case 'asks': S.asks.clear(); for (const a of m.list) S.asks.set(a.id, a); setTimeout(processAsks, 800); break;
+    case 'ask': S.asks.set(m.ask.id, m.ask); setTimeout(processAsks, 300); break;
+    case 'askDeleted': S.asks.delete(m.askId); break;
+    case 'askClaimed': { const f = claimWait.get(m.askId); if (f) { claimWait.delete(m.askId); f(m.ok); } break; }
     case 'error': toast('服务端：' + m.message, 4000); break;
   }
   scheduleRender();
@@ -232,6 +237,7 @@ function jobStats(job) {
 
 function render() {
   refreshImportList();
+  renderAsks();
   renderDevices();
   renderJobs();
   if (S.modal && S.modal.kind === 'results') renderResults();
@@ -399,7 +405,13 @@ function itemText(job, t) {
   return typeof t.input === 'string' ? t.input : JSON.stringify(t.input);
 }
 
-function outText(v) { return typeof v === 'string' ? v : JSON.stringify(v, null, 2); }
+function outText(v) {
+  if (v && typeof v === 'object' && Array.isArray(v.papers)) {
+    return `检索词：${v.query}（Europe PMC 共 ${v.total || 0} 条，综述/荟萃 ${v.reviewTotal || 0} 条；检索日期 ${v.searchedAt || ''}）\n\n`
+      + v.papers.map((p, i) => `${i + 1}. ` + paperText({ ...p, _q: v.query }, 800).replace(/\n/g, '\n   ')).join('\n\n');
+  }
+  return typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+}
 
 function consistent(t) {
   const oks = t.results.filter(isGood);
@@ -442,7 +454,7 @@ function renderResults() {
         ${t.results.map((r, k) => {
           const passBad = r.ok && r.out && r.out.pass === false;
           const qcBad = r.qc && !r.qc.pass;
-          const preview = r.ok ? short(r.out, 140) : r.err;
+          const preview = r.ok ? (r.out && Array.isArray(r.out.papers) ? `检索“${r.out.query}”：带回 ${r.out.papers.length} 篇（${r.out.papers.filter((p) => /荟萃|系统综述/.test(p.level)).length} 篇高等级证据）` : short(r.out, 140)) : r.err;
           const vchips = r.qc && r.qc.verdicts ? Object.entries(r.qc.verdicts).map(([L, v]) => `<span class="pill">${L} ${v.v} ${v.c}</span>`).join(' ') : '';
           return `<details class="res ${qcBad ? 'lowq' : r.ok ? (passBad ? 'counter' : '') : 'bad'}" data-k="${t.id}-${k}" ${openSet.has(t.id + '-' + k) ? 'open' : ''}>
             <summary><span class="who">${esc(r.name)} · ${fmtMs(r.ms)}</span> ${qcBad ? `<span class="pill bad">质检不合格：${esc(r.qc.reasons.join('；'))}</span> ` : vchips} ${esc(preview)}</summary>
@@ -534,10 +546,22 @@ function collectPapers(job) {
       out.push({ ...p, _q: g.out.query, _by: g.name });
     }
   }
-  return out;
+  // 证据等级高、被引多的排前面（附加参考资料有长度限制时优先保留）
+  const rank = (p) => /荟萃|系统综述/.test(p.level || '') ? 0 : /指南/.test(p.level || '') ? 1 : /随机/.test(p.level || '') ? 2 : /队列|病例对照/.test(p.level || '') ? 3 : 4;
+  return out.sort((a, b) => rank(a) - rank(b) || (b.cited || 0) - (a.cited || 0));
 }
-function paperText(p) {
-  return `标题：${p.title}\n来源：${p.journal || '未知期刊'}，${p.year || ''}${p.pmid ? '，PMID ' + p.pmid : ''}${p.doi ? '，DOI ' + p.doi : ''}（检索词：${p._q}）\n摘要：${p.abstract || '（无摘要）'}`;
+function paperText(p, absMax = 2500) {
+  const abs = String(p.abstract || '');
+  return [
+    `标题：${p.title}`,
+    `引用：${p.citation || `${p.journal || ''}，${p.year || ''}`}`,
+    `类型：${p.level || '研究论文'}${p.cited ? `｜被引 ${p.cited} 次` : ''}${p.openAccess ? '｜可免费阅读全文' : ''}`,
+    p.mesh && p.mesh.length ? `主题词：${p.mesh.join('; ')}` : '',
+    `出处：${p.database || 'Europe PMC'}${p.pmid ? '｜PMID ' + p.pmid : ''}${p.pmcid ? '｜' + p.pmcid : ''}${p.doi ? '｜DOI ' + p.doi : ''}`,
+    p.links && p.links.length ? `链接：${p.links.join('  ')}` : '',
+    `检索词：${p._q || ''}`,
+    `摘要：${abs ? (abs.length > absMax ? abs.slice(0, absMax) + '…' : abs) : '（无摘要）'}`,
+  ].filter(Boolean).join('\n');
 }
 
 // 把所有成功结果整理成给 AI 看的材料
@@ -851,13 +875,16 @@ async function generateReport(job, via) {
     repLog(job, '');
     toast(`报告已生成：${jobName(job)}`, 4000);
     if (S.modal && S.modal.kind === 'report' && S.modal.jobId === job.id) { openReport(job); }
+    scheduleRender();
+    return rep;
   } catch (e) {
-    REP[job.id] = { running: false };
+    REP[job.id] = { running: false, error: e.message };
     repStatusText('生成报告失败：' + e.message, 'bad');
     $$('#rep-dev, #rep-host').forEach((b) => (b.disabled = false));
     if (via === 'host') hostEngine = null;
+    scheduleRender();
+    return null;
   }
-  scheduleRender();
 }
 
 function toMarkdown(job) {
@@ -1027,6 +1054,37 @@ function parseSplit(text) {
   return { core: String(d.core || ''), intent: String(d.intent || ''), props, angles, keywords };
 }
 
+// 拆题：优先主控强模型，其次在线的强模型设备
+async function splitQuestion(topic, st) {
+  const hostCfg = hostEngineUI.get();
+  const strongDevs = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused);
+  const anyDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
+  const hostStrong = hostCfg.type === 'api' || (hostCfg.type === 'webllm' && /(4B|7B|8B)/.test(hostCfg.model || ''));
+  let text, by;
+  if (hostStrong || (hostCfg.type !== 'none' && !strongDevs.length)) {
+    st('主控 AI 正在拆题…');
+    const eng = await getHostEngine((txt, p) => st(`加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
+    text = await eng.chat(SPLIT_SYS, splitPrompt(topic), { temperature: 0.3, maxTokens: 1500 });
+    by = '主控 AI · ' + eng.label();
+  } else if (anyDevs.length) {
+    if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
+    const sid = 'sp' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    S.conn.send({ type: 'addJob', job: {
+      title: '拆题：' + short(topic, 24), kind: 'ai', system: SPLIT_SYS, prompt: splitPrompt(topic),
+      temperature: 0.3, maxTokens: 1500, redundancy: 1, timeout: 600, tier: strongDevs.length ? 'strong' : 'any',
+      meta: { splitId: sid, bigctx: true, desc: '分析问题、生成命题和分析角度' },
+    }, inputs: [''] });
+    st(`已交给${strongDevs.length ? '强模型' : ''}设备拆题，请稍候…`);
+    const ts = await waitForJob((j) => j.meta && j.meta.splitId === sid, () => {});
+    const g = ts[0].results.find((r) => r.ok);
+    if (!g) throw new Error(ts[0].results[0] ? ts[0].results[0].err : '设备拆题失败');
+    text = g.out; by = '设备 ' + g.name;
+  } else {
+    throw new Error('没有可用的 AI：请在页面底部“主控 AI”里设置引擎，或让一台设备加载 AI 引擎');
+  }
+  return { d: parseSplit(text), by };
+}
+
 async function doSplit() {
   const topic = $('#ai-topic').value.trim();
   if (!topic) return toast('请先填写问题');
@@ -1034,33 +1092,7 @@ async function doSplit() {
   const btn = $('#btn-split');
   btn.disabled = true;
   try {
-    const hostCfg = hostEngineUI.get();
-    const strongDevs = S.devices.filter((d) => d.caps.ai && d.caps.strong && !d.paused);
-    const anyDevs = S.devices.filter((d) => d.caps.ai && !d.paused);
-    const hostStrong = hostCfg.type === 'api' || (hostCfg.type === 'webllm' && /(4B|7B|8B)/.test(hostCfg.model || ''));
-    let text, by;
-    if (hostStrong || (hostCfg.type !== 'none' && !strongDevs.length)) {
-      st('主控 AI 正在拆题…');
-      const eng = await getHostEngine((txt, p) => st(`加载主控模型 ${Math.round((p || 0) * 100)}%：${txt}`));
-      text = await eng.chat(SPLIT_SYS, splitPrompt(topic), { temperature: 0.3, maxTokens: 1500 });
-      by = '主控 AI · ' + eng.label();
-    } else if (anyDevs.length) {
-      if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
-      const sid = 'sp' + Date.now().toString(36);
-      S.conn.send({ type: 'addJob', job: {
-        title: '拆题：' + short(topic, 24), kind: 'ai', system: SPLIT_SYS, prompt: splitPrompt(topic),
-        temperature: 0.3, maxTokens: 1500, redundancy: 1, timeout: 600, tier: strongDevs.length ? 'strong' : 'any',
-        meta: { splitId: sid, bigctx: true, desc: '分析问题、生成命题和分析角度' },
-      }, inputs: [''] });
-      st(`已交给${strongDevs.length ? '强模型' : ''}设备拆题，请稍候…${strongDevs.length ? '' : '（只有小模型设备，拆题质量可能较差，建议设置主控 AI 为在线 API）'}`);
-      const ts = await waitForJob((j) => j.meta && j.meta.splitId === sid, () => {});
-      const g = ts[0].results.find((r) => r.ok);
-      if (!g) throw new Error(ts[0].results[0] ? ts[0].results[0].err : '设备拆题失败');
-      text = g.out; by = '设备 ' + g.name;
-    } else {
-      throw new Error('没有可用的 AI：请在页面底部“主控 AI”里设置引擎，或让一台设备加载 AI 引擎');
-    }
-    const d = parseSplit(text);
+    const { d, by } = await splitQuestion(topic, st);
     $('#ai-props').value = d.props.join('\n');
     $('#ai-items').value = d.angles.join('\n');
     $('#ai-split').value = 'lines';
@@ -1180,8 +1212,8 @@ $('#form-ai').onsubmit = (e) => {
   }, inputs);
 };
 
-function publish(job, inputs) {
-  if (S.targets.size) {
+function publish(job, inputs, opts = {}) {
+  if (S.targets.size && !opts.auto) {
     job.targets = [...S.targets];
     const ds = S.devices.filter((d) => S.targets.has(d.id));
     if (job.kind === 'ai' && !ds.some((d) => d.caps.ai)) return toast('指派的设备都没有加载 AI 引擎，不能做 AI 任务', 5000);
@@ -1192,10 +1224,160 @@ function publish(job, inputs) {
   const msg = { type: 'addJob', job, inputs };
   if (JSON.stringify(msg).length > 900000) return toast('任务内容太大（超过 900KB），请减少份数或输入内容', 5000);
   S.conn.send(msg);
+  if (opts.auto) return true;
   if (S.targets.size) { S.targets.clear(); render(); }
   toast(`已发布：${job.title}（${inputs.length} 份）`);
   if (job.kind === 'ai') { aiTitleTouched = false; }
+  return true;
 }
+
+// ───────── 一键全流程：拆题 → 检索文献 → 多角度分析 → 完整报告 ─────────
+// 分析用的强模型：在线的强模型设备；没有的话自动开启“本机算力”（用主控 AI 的设置，并发跑多个角度）
+async function ensureStrongCompute(st) {
+  const strong = () => S.devices.some((d) => d.caps.ai && d.caps.strong && !d.paused);
+  if (strong()) return;
+  const cfg = hostEngineUI.get();
+  if (cfg.type === 'none') throw new Error('没有强模型可用：请在页面底部“主控 AI”里设置在线 API，或让一台设备用在线 API');
+  st('没有在线的强模型设备，正在开启“本机算力”（使用主控 AI）…');
+  if ($('#local-card').classList.contains('hidden')) startLocal();
+  for (let i = 0; i < 60 && !strong(); i++) await new Promise((r) => setTimeout(r, 500));
+  if (!strong()) throw new Error('本机算力没能用上主控 AI（主控 AI 需要是在线 API 或 4B 以上模型）');
+}
+
+function buildSmartJob(topic, d, ref, extraMeta = {}) {
+  const t = AI_TEMPLATES.find((x) => x.id === 'smart');
+  let prompt = t.prompt.split('{{topic}}').join(topic);
+  if (ref) prompt += '\n\n【参考资料（请优先依据这些资料，引用时注明标题或 PMID）】\n' + (ref.length > 15000 ? ref.slice(0, 15000) + '\n…' : ref);
+  prompt += verdictBlock(d.props);
+  return {
+    title: '智能检验：' + short(topic, 24), kind: 'ai', system: t.system, prompt,
+    qc: { props: d.props.length, angle: true }, tier: 'strong',
+    temperature: 0.5, maxTokens: t.maxTokens || 1000, redundancy: 1, timeout: 900,
+    meta: { topic, props: d.props, summaryPrompt: t.summaryPrompt, desc: `一键全流程 · ${d.angles.length} 个角度 · ${d.props.length} 个命题${ref ? ' · 附文献资料' : ''} · 问题：${short(topic, 60)}`, ...extraMeta },
+  };
+}
+
+async function autoPipeline(topic, { collect = true, report = true } = {}, st = () => {}) {
+  if (!S.conn || !S.conn.open) throw new Error('还没连上服务器');
+  const pid = 'pl' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  await ensureStrongCompute(st);
+  st('① 拆题：分析问题、生成命题和角度…');
+  const { d } = await splitQuestion(topic, (x) => st('① ' + x));
+  let ref = '';
+  if (collect && d.keywords.length && S.devices.some((x) => x.caps.js && !x.paused)) {
+    const tpl = JS_TEMPLATES.find((x) => x.id === 'europepmc');
+    publish({
+      title: '文献检索：' + short(topic, 20), kind: 'js', code: tpl.code, summarize: tpl.summarize, redundancy: 1, timeout: 90,
+      meta: { pipeId: pid, stage: 'collect', topic, desc: `一键全流程 · 检索文献 · ${d.keywords.join('；')}` },
+    }, d.keywords, { auto: true });
+    st(`② 检索文献：${d.keywords.length} 组检索词已分给设备…`);
+    const ts = await waitForJob((j) => j.meta && j.meta.pipeId === pid && j.meta.stage === 'collect', (n, m) => st(`② 检索文献：${n}/${m} 组完成`));
+    const cj = S.jobs.get(ts[0].jobId);
+    const papers = collectPapers(cj);
+    if (papers.length) ref = `（共 ${papers.length} 篇，按证据等级排序）\n\n` + papers.map((p) => paperText(p, 1200)).join('\n\n-----\n\n');
+    st(`② 检索文献完成：${papers.length} 篇`);
+  }
+  await ensureStrongCompute(st);
+  publish(buildSmartJob(topic, d, ref, { pipeId: pid, stage: 'analysis' }), d.angles, { auto: true });
+  st(`③ 多角度分析：${d.angles.length} 个角度已分给强模型…`);
+  const ats = await waitForJob((j) => j.meta && j.meta.pipeId === pid && j.meta.stage === 'analysis', (n, m) => st(`③ 多角度分析：${n}/${m} 个角度完成`));
+  const job = S.jobs.get(ats[0].jobId);
+  const vr = verdictStats(job);
+  let md = '';
+  if (report) {
+    st('④ 撰写完整报告（多方面分析、正反资料、总结报告）…');
+    const via = hostEngineUI.get().type !== 'none' ? 'host' : 'device';
+    const rep = await generateReport(job, via);
+    if (!rep) throw new Error('报告生成失败：' + ((REP[job.id] && REP[job.id].error) || '未知原因'));
+    md = rep.md;
+  } else {
+    md = `# ${jobName(job)}\n\n` + (vr ? verdictText(vr) + '\n\n' : '') + toMarkdown(job);
+  }
+  if (ref) md += '\n\n---\n\n## 附录：检索到的文献\n\n' + ref;
+  st('✅ 全部完成');
+  return { job, md, d };
+}
+
+$('#btn-pipeline').onclick = async () => {
+  const topic = $('#ai-topic').value.trim();
+  if (!topic) return toast('请先填写问题');
+  const st = (t, cls = '') => { $('#split-status').className = 'rep-status ' + cls; $('#split-status').textContent = t; };
+  const btn = $('#btn-pipeline');
+  btn.disabled = true;
+  try {
+    const { job, md } = await autoPipeline(topic, { collect: $('#pl-collect').checked, report: $('#pl-report').checked }, st);
+    store.set('qs.report.' + job.id, { md, at: Date.now(), by: '一键全流程', cleaned: true });
+    openReport(job);
+  } catch (e) {
+    st('一键全流程失败：' + e.message, 'bad');
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+// ───────── 手机提问：主控自动处理 ─────────
+const claimWait = new Map();
+let askBusy = null;
+$('#auto-ask').checked = store.get('qs.autoAsk', true);
+$('#auto-ask').onchange = () => { store.set('qs.autoAsk', $('#auto-ask').checked); processAsks(); };
+
+function claimAsk(id) {
+  return new Promise((resolve) => {
+    claimWait.set(id, resolve);
+    S.conn.send({ type: 'askClaim', askId: id });
+    setTimeout(() => { if (claimWait.has(id)) { claimWait.delete(id); resolve(false); } }, 6000);
+  });
+}
+
+async function processAsks() {
+  if (askBusy || !$('#auto-ask').checked || !S.conn || !S.conn.open) return;
+  const hostIdsOpen = true;
+  const a = [...S.asks.values()].filter((x) => !x.done).sort((x, y) => x.created - y.created)[0];
+  if (!a || !hostIdsOpen) return;
+  askBusy = a.id;
+  renderAsks();
+  let last = '', lastAt = 0;
+  const upd = (status, extra = {}) => {
+    const now = Date.now();
+    if (!extra.done && (status === last || now - lastAt < 1200)) return;
+    last = status; lastAt = now;
+    S.conn.send({ type: 'askUpdate', askId: a.id, status, ...extra });
+  };
+  try {
+    if (!(await claimAsk(a.id))) return;
+    toast(`开始处理 ${a.name} 的提问`, 3000);
+    try {
+      const { job, md } = await autoPipeline(a.question, { collect: a.collect, report: a.wantReport !== false }, (t) => upd(t));
+      store.set('qs.report.' + job.id, { md, at: Date.now(), by: '手机提问 · ' + a.name, cleaned: true });
+      upd('✅ 完成，报告已发回手机', { done: true, report: md, title: jobName(job) });
+    } catch (e) {
+      upd('❌ 失败：' + e.message, { done: true, error: e.message });
+    }
+  } finally {
+    askBusy = null;
+    renderAsks();
+    setTimeout(processAsks, 1000);
+  }
+}
+
+function renderAsks() {
+  const list = [...S.asks.values()].sort((x, y) => y.created - x.created);
+  $('#ask-count').textContent = list.filter((a) => !a.done).length;
+  if (!list.length) { $('#asks').innerHTML = '<p class="muted small">还没有手机提问</p>'; return; }
+  $('#asks').innerHTML = list.slice(0, 20).map((a) => `
+    <div class="ask-item ${a.done ? (a.ok ? 'ok' : 'bad') : ''}">
+      <div><b>${esc(a.name)}</b> <span class="muted small">${new Date(a.created).toLocaleString()}</span>
+        ${a.collect ? '<span class="pill">检索文献</span>' : ''}${a.wantReport ? '<span class="pill">完整报告</span>' : ''}
+        ${askBusy === a.id ? '<span class="pill wait">本页正在处理</span>' : ''}</div>
+      <div class="ask-q">${esc(a.question)}</div>
+      <div class="small ${a.done ? (a.ok ? 'ok' : 'bad') : 'muted'}">${esc(a.status || '')}${a.hasReport ? `（报告 ${Math.round(a.reportLen / 100) / 10} 千字）` : ''}</div>
+      <button class="sm ghost" data-del-ask="${esc(a.id)}">删除</button>
+    </div>`).join('');
+}
+$('#asks').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-del-ask]');
+  if (b && confirm('删除这条手机提问？')) S.conn.send({ type: 'askDelete', askId: b.dataset.delAsk });
+});
 
 // ───────── 主控 AI ─────────
 const hostEngineUI = mountEngineConfig($('#host-engine'), { storeKey: 'qs.hostEngine', title: '汇总用的 AI' });
